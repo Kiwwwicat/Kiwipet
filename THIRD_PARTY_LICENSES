@@ -21,3 +21,19 @@ pywin32
 Copyright (c) Mark Hammond and contributors
 Licensed under Python Software Foundation License
 https://github.com/mhammond/pywin32
+
+Pretendard (bundled font: Pretendard-Medium.otf, Pretendard-Bold.otf)
+---------------------------------------------------------------------
+Copyright (c) 2021 Kil Hyung-jin
+Licensed under the SIL Open Font License, Version 1.1
+https://github.com/orioncactus/pretendard
+https://openfontlicense.org/
+
+certifi (bundled CA certificate store for TLS verification)
+-----------------------------------------------------------
+Author: Kenneth Reitz (certifi project)
+Contains Mozilla's root CA certificate bundle (cacert.pem)
+Licensed under the Mozilla Public License 2.0 (MPL-2.0)
+https://github.com/certifi/python-certifi
+https://www.mozilla.org/en-US/MPL/2.0/
+The MPL-2.0 covered files are used unmodified; their source form is available at the URL above.

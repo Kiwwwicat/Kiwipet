@@ -861,7 +861,7 @@ class CharacterWidget(QWidget):
 
         # 낙하 중이면 윈도우 위 착지 감지
         if self.velocity_y > 0 and not self.on_window:
-            window_top = self.detect_window_below(new_x, new_y)
+            window_top = self.detect_window_below(new_x, new_y, prev_y=y, ground=ground)
             if window_top is not None and new_y >= window_top:
                 # 윈도우 위에 착지
                 self.on_window = True
@@ -946,6 +946,15 @@ class CharacterWidget(QWidget):
         """창 위에 있는지 확인하고 자동으로 떨어지기"""
         # 윈도우 위에 있다가 가장자리를 벗어나면 떨어지기
         if self.on_window:
+            # 점프 중에는 검사하지 않음 (착지 높이는 window_top 유지)
+            if not self.on_ground:
+                return
+            # 서 있는 동안은 5프레임마다만 검사 (EnumWindows 비용 절감)
+            self._window_check_counter = (
+                getattr(self, "_window_check_counter", 0) + 1
+            ) % 5
+            if self._window_check_counter != 0:
+                return
             # 현재 위치에서 윈도우가 여전히 있는지 확인
             window_top = self.detect_window_below(self.x(), self.y())
             if window_top is None or abs(window_top - self.window_top) > 10:
@@ -954,53 +963,34 @@ class CharacterWidget(QWidget):
                 self.window_top = 0
                 self.on_ground = False
 
-    def detect_window_below(self, x, y):
-        """현재 위치 아래에 윈도우가 있는지 감지"""
+    def detect_window_below(self, x, y, prev_y=None, ground=None):
+        """윈도우 착지/지지 감지 - 캐릭터 위젯 y(상단) 기준 값 반환
+        prev_y가 있으면 낙하 교차 판정(이전 프레임 y -> 이번 y 사이에 창 상단 통과),
+        없으면 현재 서 있는 창이 발밑에 아직 있는지 판정
+        (이 앱 자신의 창/최소화/최대화/전체화면/가려진 창은 후보에서 제외)"""
         if not winplat._win32_available:
             return None
 
         try:
-            windows = []
-
-            def enum_callback(hwnd, results):
-                if winplat.win32gui.IsWindowVisible(hwnd):
-                    rect = winplat.win32gui.GetWindowRect(hwnd)
-                    # rect = (left, top, right, bottom)
-                    if (
-                        rect[2] - rect[0] > 100 and rect[3] - rect[1] > 50
-                    ):  # 최소 크기 필터
-                        results.append((hwnd, rect))
-                return True
-
-            winplat.win32gui.EnumWindows(enum_callback, windows)
-
-            # 캐릭터 위치 기준으로 아래에 있는 윈도우 찾기
-            char_center_x = x + self.width() // 2
-            char_bottom = y + self.height()
-
-            best_raw_top = None
-            # 이번 프레임 낙하량 (정지 상태 재확인 호출은 top == char_bottom
-            # 케이스를 잡도록 최소 1)
-            fall_step = max(int(self.velocity_y), 1)
-
-            for hwnd, rect in windows:
-                left, top, right, bottom = rect
-                # 캐릭터가 윈도우의 x 범위 안에 있고, 이번 프레임에 발이
-                # 창 상단을 통과했거나 그 위에 서 있을 때.
-                # (기존 'top > char_bottom' 필터는 착지 판정 'top <= char_bottom'과
-                # 상호 배타라 창 위 올라서기가 한 번도 발동하지 못했음)
-                if left < char_center_x < right:
-                    if (
-                        char_bottom - fall_step <= top <= char_bottom
-                        and top < self.ground_level
-                    ):
-                        # raw top끼리 비교해 가장 높은 창 선택
-                        if best_raw_top is None or top < best_raw_top:
-                            best_raw_top = top
-
-            if best_raw_top is None:
+            rects = winplat._enum_landing_window_rects()
+            if not rects:
                 return None
-            return best_raw_top - self.height()  # 캐릭터 발 위치
+
+            h = self.height()
+            char_center_x = x + self.width() // 2
+
+            if prev_y is not None:
+                if ground is None:
+                    ground = self.get_current_ground_level(x)
+                top = winplat._find_landing_window_top(
+                    rects, char_center_x, prev_y + h, y + h, ground + h
+                )
+            else:
+                top = winplat._find_supporting_window_top(rects, char_center_x, y + h)
+
+            if top is None:
+                return None
+            return top - h  # 창 상단(화면 y) -> 캐릭터 위젯 y
         except Exception:
             return None
 

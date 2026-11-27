@@ -4,6 +4,7 @@ import sys
 import os
 import tempfile
 import platform
+import time
 
 from PyQt5.QtWidgets import QApplication, QMessageBox
 from PyQt5.QtCore import Qt, QLockFile
@@ -11,6 +12,23 @@ from PyQt5.QtGui import QFont, QPixmap, QPainter, QColor, QPainterPath, QIcon
 
 from kiwipet.theme import load_pretendard_font
 from kiwipet.ui.main_window import MainWindow
+
+
+_LOCK_RETRY_COUNT = 10  # 락 획득 실패 시 재시도 횟수
+_LOCK_RETRY_INTERVAL = 0.5  # 재시도 간격(초)
+
+
+def _acquire_instance_lock(lock, retries=_LOCK_RETRY_COUNT, interval=_LOCK_RETRY_INTERVAL):
+    """단일 인스턴스 락 획득. 실패하면 interval 간격으로 최대 retries회 재시도
+    (재시작 시 종료 중인 이전 프로세스가 락을 놓을 때까지 기다림)"""
+    if lock.tryLock(0):
+        return True
+    for attempt in range(retries):
+        time.sleep(interval)
+        if lock.tryLock(0):
+            print(f"[단일 인스턴스] 락 획득 (재시도 {attempt + 1}회)")
+            return True
+    return False
 
 
 def main():
@@ -21,7 +39,7 @@ def main():
     lock_file_path = os.path.join(tempfile.gettempdir(), "kiwipet.lock")
     single_instance_lock = QLockFile(lock_file_path)
     single_instance_lock.setStaleLockTime(0)
-    if not single_instance_lock.tryLock(0):
+    if not _acquire_instance_lock(single_instance_lock):
         QMessageBox.warning(None, "Kiwipet", "Kiwipet이 이미 실행 중입니다.")
         sys.exit(0)
     app._single_instance_lock = single_instance_lock  # 앱 수명 동안 참조 유지

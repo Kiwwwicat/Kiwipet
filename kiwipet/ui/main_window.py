@@ -69,16 +69,23 @@ from kiwipet.ai import client as ai_client
 from kiwipet.ai import cache as ai_cache_mod
 from kiwipet.ai.client import (
     DEFAULT_GEMINI_MODEL,
+    GEMINI_AUTO_MODEL,
     GEMINI_MODELS,
     KNOWN_DEAD_MODELS,
     _ApiTestBridge,
     _ModelListBridge,
     clean_api_key,
+    commit_auto_model,
+    get_auto_model_state,
+    get_gemini_model,
     is_ai_enabled,
     label_for_model,
     list_generation_models,
     migrate_deprecated_model,
+    probe_gemini_model,
+    resolve_auto_model,
     set_ai_enabled,
+    set_auto_model_state,
     set_gemini_api_key,
     set_gemini_model,
 )
@@ -147,12 +154,16 @@ class MainWindow(QMainWindow):
         self.relationships = {}  # {(char_id1, char_id2): 'relationship_type'}
         self.dialogues = {}  # {char_id: {'기본': [...], 'char_0': [...], ...}}
         self.gemini_api_key = ""  # Gemini API 키
-        self.gemini_model = DEFAULT_GEMINI_MODEL  # Gemini 모델
+        self.gemini_model = DEFAULT_GEMINI_MODEL  # Gemini 모델 (기본: 자동)
         self.ai_enabled = False  # AI 활성화 상태
 
         # 자동 백업 설정
         self.auto_backup_enabled = True  # 기본: 켜짐
         self.max_backups = 12  # 기본: 12개 유지
+        self._last_backup_folder = ""  # 마지막 개별 백업 폴더 (설정 파일에 저장)
+
+        # 설정 파일 손상 감지 시 이번 실행 동안 모든 저장 차단 (원본 덮어쓰기 방지)
+        self._config_load_failed = False
 
         # 캐릭터당 최대 대사 개수 (0 = 제한 없음). 도달 시 자동 생성에서 제외
         self.max_ai_dialogues = 0
@@ -1988,6 +1999,11 @@ class MainWindow(QMainWindow):
                 # 성격이 새로 추가되었는지 확인
                 personality_added = new_personality and not current_personality
 
+                # 대사 저장 (기본 대사만 교체, 상호작용 대사 char_X 키는 유지)
+                if char_id not in self.dialogues:
+                    self.dialogues[char_id] = {}
+                self.dialogues[char_id]["기본"] = new_dialogues
+
                 # 캐릭터 위젯에 성격 정보 업데이트
                 for char in self.characters:
                     if char.char_id == char_id:
@@ -1995,7 +2011,7 @@ class MainWindow(QMainWindow):
                         char.background_story = new_background_story
                         char.nicknames = new_nicknames
                         char.char_name = char_name
-                        char.dialogues = {"기본": new_dialogues}
+                        char.dialogues = self.dialogues[char_id]
                         char.stories = new_stories
                         break
 
@@ -2006,11 +2022,6 @@ class MainWindow(QMainWindow):
                 self.character_data[char_id]["background_story"] = new_background_story
                 self.character_data[char_id]["nicknames"] = new_nicknames
                 self.character_data[char_id]["stories"] = new_stories
-
-                # 대사 저장
-                if char_id not in self.dialogues:
-                    self.dialogues[char_id] = {}
-                self.dialogues[char_id]["기본"] = new_dialogues
 
                 # 수동 대사를 AI 캐시에 동기화
                 sync_dialogues_to_ai_cache(char_id, self.dialogues[char_id])
@@ -2460,7 +2471,7 @@ class MainWindow(QMainWindow):
             _body()
         except Exception as e:
             print(f"[AI] 대사 생성 처리 중 오류: {type(e).__name__}: {e}")
-            self._current_ai_mode = None
+            self._clear_ai_mode(mode)
             if spec["uses_btn"]:
                 self._is_generating_now = False
                 if getattr(self, "_generate_now_btn", None):
@@ -2470,11 +2481,17 @@ class MainWindow(QMainWindow):
                     except Exception:
                         pass
 
+    def _clear_ai_mode(self, mode):
+        """현재 모드가 이 체인의 모드일 때만 해제 (다른 생성 체인이 동시에 돌 때
+        한 체인의 종료가 다른 체인의 모드를 지우지 않게 분리)."""
+        if self._current_ai_mode == mode:
+            self._current_ai_mode = None
+
     def _drain_generation_queue(self, mode):
         """큐 소진 시 처리 (프로세서 가드 경로 - 4벌 통합)."""
         if mode == "cache":
             print("[AI] 모든 캐릭터 캐시 생성 요청 완료")
-            self._current_ai_mode = None
+            self._clear_ai_mode(mode)
             # 모든 캐릭터의 생성 상태 지우기
             for char in self.characters:
                 char.generating_status = ""
@@ -2482,16 +2499,16 @@ class MainWindow(QMainWindow):
         elif mode == "generate_now":
             print("[AI] 즉시 대사 생성 완료")
             self._is_generating_now = False
-            self._current_ai_mode = None
+            self._clear_ai_mode(mode)
             if self._generate_now_btn:
                 self._generate_now_btn.setEnabled(True)
                 self._generate_now_btn.setText("즉시 대사 생성")
         elif mode == "uncached":
             print("[AI] 캐시 없는 캐릭터 생성 완료")
-            self._current_ai_mode = None
+            self._clear_ai_mode(mode)
         elif mode == "add":
             print("[AI] 대사 추가 완료")
-            self._current_ai_mode = None
+            self._clear_ai_mode(mode)
 
     def _advance_generation_queue(self, mode, item):
         """완료 큐 tail: 다음 캐릭터 예약 또는 큐 종료 (모드별 통합)."""
@@ -2502,6 +2519,8 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(
                     60000, lambda m=mode: self._process_next_in_queue(m)
                 )
+            else:
+                self._clear_ai_mode(mode)
             return
 
         # generate_now/uncached: 여기서 인덱스를 올린다
@@ -2520,12 +2539,12 @@ class MainWindow(QMainWindow):
             if spec["uses_btn"]:
                 print("[AI] 즉시 대사 생성 완료")
                 self._is_generating_now = False
-                self._current_ai_mode = None
+                self._clear_ai_mode(mode)
                 if self._generate_now_btn:
                     self._generate_now_btn.setEnabled(True)
                     self._generate_now_btn.setText("즉시 대사 생성")
             else:
-                self._current_ai_mode = None
+                self._clear_ai_mode(mode)
 
     def _next_char_id(self):
         """비어 있는 char_id를 찾거나 없으면 counter 값을 반환 (3벌 통합)."""
@@ -2908,9 +2927,12 @@ class MainWindow(QMainWindow):
         if not self._ai_complete_queue:
             return
 
+        mode = None
         try:
             # 큐에서 하나 꺼내기
             item = self._ai_complete_queue.pop(0)
+            # 요청 시점에 기록된 모드 (여러 생성 체인이 동시에 돌아도 섞이지 않게)
+            mode = item.get("mode")
             char_id = item.get("char_id")
             solo = item.get("solo", []) or []
             interaction = item.get("interaction", {}) or {}
@@ -2921,8 +2943,8 @@ class MainWindow(QMainWindow):
             # 새 캐릭터로 대사가 전이되는 것 방지) - 큐 진행은 계속
             if char_id is not None and char_id not in self.character_data:
                 print(f"[AI] char_id={char_id} 삭제됨 - 완료 결과 폐기")
-                mode = item.get("mode")
                 if mode == "single":
+                    self._clear_ai_mode(mode)
                     self.update_ai_timer_interval()
                 elif mode in _GEN_QUEUE_SPECS:
                     self._advance_generation_queue(mode, item)
@@ -3097,23 +3119,24 @@ class MainWindow(QMainWindow):
             # 모드에 따라 다음 처리 (에러여도 다음 캐릭터로 진행)
             # item에 실려 온 모드로 분기 (완료 시점의 _current_ai_mode는
             # 중첩 실행 시 다른 큐가 덮어썼을 수 있음)
-            mode = item.get("mode")
             if mode == "single":
+                self._clear_ai_mode(mode)
                 self.update_ai_timer_interval()
             elif mode in _GEN_QUEUE_SPECS:
                 self._advance_generation_queue(mode, item)
 
         except Exception as e:
             print(f"[AI] 큐 처리 중 오류: {type(e).__name__}: {e}")
-            # 오류가 발생해도 계속 진행
-            self._is_generating_now = False
-            self._current_ai_mode = None
-            if hasattr(self, "_generate_now_btn") and self._generate_now_btn:
-                try:
-                    self._generate_now_btn.setEnabled(True)
-                    self._generate_now_btn.setText("즉시 대사 생성")
-                except Exception:
-                    pass
+            # 오류가 발생해도 계속 진행 (즉시 생성 체인의 항목일 때만 버튼 상태 복구)
+            if mode in (None, "generate_now"):
+                self._is_generating_now = False
+                if hasattr(self, "_generate_now_btn") and self._generate_now_btn:
+                    try:
+                        self._generate_now_btn.setEnabled(True)
+                        self._generate_now_btn.setText("즉시 대사 생성")
+                    except Exception:
+                        pass
+            self._clear_ai_mode(mode)
 
     def regenerate_ai_cache(self):
         """AI 대사 캐시 재생성/추가
@@ -3372,8 +3395,36 @@ class MainWindow(QMainWindow):
         self._image_b64_cache[char_id] = (image_path, mtime, b64, image_ext)
         return b64
 
+    def _write_config_atomic(self, config):
+        """설정 파일 원자적 저장 (임시 파일에 쓰고 fsync 후 교체)
+        설정 파일 손상 감지 상태면 쓰지 않고 False 반환"""
+        if getattr(self, "_config_load_failed", False):
+            print("[저장 차단] 설정 파일 손상 감지됨 - 이번 실행에서는 저장하지 않음")
+            return False
+
+        tmp_path = self.config_file + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(config, f, ensure_ascii=False, indent=2)
+                f.flush()  # 강제 플러시
+                os.fsync(f.fileno())  # 디스크에 강제 쓰기
+            os.replace(tmp_path, self.config_file)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        return True
+
     def save_characters(self):
         """캐릭터 설정 저장"""
+        # 설정 파일 손상 감지 시 저장 차단 (손상 원본/백업 보호)
+        if getattr(self, "_config_load_failed", False):
+            print("[저장 차단] 설정 파일 손상 감지됨 - 이번 실행에서는 저장하지 않음")
+            return
+
         # 복원 후에는 저장하지 않음 (복원된 파일 보호)
         if getattr(self, "_skip_save_on_close", False):
             print("[저장 스킵] 복원 모드 - 저장하지 않음")
@@ -3432,6 +3483,10 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 print(f"[저장] 기존 캐시 로드 실패: {e}")
 
+        # 생성 중 선택 모델이 종료돼 자동 모드로 바뀌었을 수 있으므로 전역 값과 동기화
+        self.gemini_model = get_gemini_model()
+        auto_resolved, auto_checked = get_auto_model_state()
+
         config = {
             "char_id_counter": self.char_id_counter,
             "characters": [],
@@ -3439,6 +3494,8 @@ class MainWindow(QMainWindow):
             "dialogues": {},
             "gemini_api_key": self.gemini_api_key,  # API 키 저장
             "gemini_model": self.gemini_model,  # AI 모델 저장
+            "gemini_auto_model": auto_resolved,  # 자동 모드 확인 모델
+            "gemini_auto_checked": auto_checked,  # 자동 모드 확인 날짜
             "ai_enabled": self.ai_enabled,  # AI 활성화 상태 저장
             "ai_dialogues_cache": ai_cache_to_save,  # AI 대사 캐시 저장
             "selected_monitor": getattr(
@@ -3505,11 +3562,25 @@ class MainWindow(QMainWindow):
         prev_chars = None  # 캐릭터 저장 실패 시 이전 저장본 재사용용 (lazy load)
         for char_id, data in self.character_data.items():
             # 이미지를 base64로 인코딩하여 저장 (경로+mtime 불변이면 캐시 재사용)
+            image_failed = False
             try:
                 print(f"[저장] 캐릭터 {char_id}: {data.get('name', '이름없음')}")
                 image_path = data["image_path"]
                 image_ext = os.path.splitext(image_path)[1]
-                image_data = self._get_cached_image_b64(char_id, image_path, image_ext)
+                try:
+                    image_data = self._get_cached_image_b64(
+                        char_id, image_path, image_ext
+                    )
+                except Exception as img_err:
+                    # 이미지 읽기 실패 -> 마지막 정상 이미지(로드/이전 저장 때 인코딩한 값) 사용
+                    cached = self._image_b64_cache.get(char_id)
+                    if cached is None:
+                        image_failed = True
+                        raise
+                    image_data, image_ext = cached[2], cached[3]
+                    print(
+                        f"[저장] 캐릭터 {char_id} 이미지 읽기 실패 - 마지막 정상 이미지 사용: {img_err}"
+                    )
 
                 config["characters"].append(
                     {
@@ -3549,17 +3620,20 @@ class MainWindow(QMainWindow):
                 if prev_entry is not None:
                     config["characters"].append(prev_entry)
                     print(f"[저장] 캐릭터 {char_id}: 이전 저장본 엔트리 재사용")
+                elif image_failed:
+                    # 대체 이미지도 이전 저장본도 없으면 캐릭터가 저장에서 빠지므로
+                    # 이번 저장 자체를 취소 (기존 설정 파일 보존)
+                    print(
+                        f"[저장 중단] 캐릭터 {char_id} 이미지 읽기 실패, 대체 이미지 없음 - 캐릭터 누락 방지를 위해 이번 저장 취소"
+                    )
+                    return
                 else:
                     print(f"[경고] 캐릭터 {char_id} 저장 누락 - 이전 저장본에도 없음")
 
         try:
             # 원자적 저장: 임시 파일에 완전히 쓴 뒤 교체 (쓰기 중단 시 원본 보존)
-            tmp_file = self.config_file + ".tmp"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(config, f, ensure_ascii=False, indent=2)
-                f.flush()  # 강제 플러시
-                os.fsync(f.fileno())  # 디스크에 강제 쓰기
-            os.replace(tmp_file, self.config_file)
+            if not self._write_config_atomic(config):
+                return
 
             file_size = os.path.getsize(self.config_file)
             file_size_mb = file_size / (1024 * 1024)
@@ -3855,6 +3929,37 @@ class MainWindow(QMainWindow):
         if app_icon:
             self.setWindowIcon(app_icon)
 
+    def _handle_corrupt_config(self):
+        """설정 파일 손상 시: 원본 보존 + 이번 실행 저장 차단 + 사용자 안내"""
+        import shutil
+        from datetime import datetime
+
+        self._config_load_failed = True
+        corrupt_path = (
+            f"{self.config_file}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        try:
+            shutil.copy2(self.config_file, corrupt_path)
+            print(f"[로드 오류] 손상된 설정 파일 원본 보존: {corrupt_path}")
+            preserved_msg = (
+                f"원본은 아래 이름으로 보존했습니다:\n{os.path.basename(corrupt_path)}"
+            )
+        except Exception as e:
+            print(f"[로드 오류] 손상 파일 복사 실패: {e}")
+            preserved_msg = "원본 파일은 덮어쓰지 않고 그대로 두었습니다."
+
+        backup_dir = os.path.join(os.path.dirname(self.config_file), "backups")
+        msg = (
+            "설정 파일(kiwipet_config.json)이 손상되어 불러오지 못했습니다.\n\n"
+            f"{preserved_msg}\n\n"
+            f"백업 폴더({backup_dir})의 자동 백업으로 복원할 수 있습니다.\n"
+            "(설정 > 백업 복원 > '데이터 복원하기' 후 프로그램을 다시 켜주세요)\n\n"
+            "원본을 덮어쓰지 않도록 이번 실행에서는 설정이 저장되지 않습니다."
+        )
+        QTimer.singleShot(
+            0, lambda: QMessageBox.warning(self, "설정 파일 손상", msg)
+        )
+
     def load_characters(self):
         """캐릭터 설정 로드"""
         print(f"[로드 시작] 설정 파일: {self.config_file}")
@@ -3881,9 +3986,12 @@ class MainWindow(QMainWindow):
             try:
                 with open(self.config_file, "r", encoding="utf-8") as f:
                     config = json.load(f)
+                if not isinstance(config, dict):
+                    raise ValueError("설정 파일 최상위가 객체가 아님")
                 print("[로드] 설정 파일 읽기 성공")
-            except json.JSONDecodeError as e:
-                print(f"[로드 오류] JSON 파싱 실패: {e}")
+            except Exception as e:
+                print(f"[로드 오류] 설정 파일 읽기/파싱 실패: {e}")
+                self._handle_corrupt_config()
                 return
 
             self.char_id_counter = config.get("char_id_counter", 0)
@@ -3898,19 +4006,26 @@ class MainWindow(QMainWindow):
 
             # AI 모델 로드
             loaded_model = config.get("gemini_model", DEFAULT_GEMINI_MODEL)
-            # 1단계: gemini- 접두가 아니거나, 확인된 종료 모델(KNOWN_DEAD_MODELS)이면
-            # 기본값으로 되돌린다. 동적 조회(models.list)로 새로 선택된 모델은
-            # 내장 GEMINI_MODELS 목록에 없어도 gemini- 접두만 만족하면 그대로 유지된다.
-            if (
+            # 1단계: 자동 모드가 아니면서 gemini- 접두가 아니거나, 확인된 종료 모델
+            # (KNOWN_DEAD_MODELS: 1.5/2.0/preview 등)이면 자동 모드로 전환한다.
+            # 동적 조회(models.list)로 새로 선택된 모델은 내장 GEMINI_MODELS 목록에
+            # 없어도 gemini- 접두만 만족하면 그대로 유지된다.
+            if loaded_model != GEMINI_AUTO_MODEL and (
                 not isinstance(loaded_model, str)
                 or not loaded_model.startswith("gemini-")
                 or loaded_model in KNOWN_DEAD_MODELS
             ):
                 print(
-                    f"[로드] 종료/미지원 모델 감지 '{loaded_model}' -> 기본 모델로 전환"
+                    f"[로드] 종료/미지원 모델 감지 '{loaded_model}' -> 자동 모드로 전환"
                 )
-                loaded_model = DEFAULT_GEMINI_MODEL
-            # 2단계: 현재 선택된 모델이 종료일 지났으면 대체 Preview로 전환
+                loaded_model = GEMINI_AUTO_MODEL
+            # 자동 모드가 없던 이전 버전(1.4.0 이하)에서 만든 설정은 한 번 자동 모드로 올림
+            # -> 옛 기본값에 머물지 않고 최신 모델을 쓰게 됨.
+            #    1.5.0에서 저장한 뒤에는 이 키가 생기므로 사용자가 고른 모델을 그대로 둠
+            elif "gemini_auto_model" not in config and loaded_model != GEMINI_AUTO_MODEL:
+                print(f"[로드] 이전 버전 설정 '{loaded_model}' -> 자동 모드로 전환")
+                loaded_model = GEMINI_AUTO_MODEL
+            # 2단계: 현재 선택된 모델이 종료일 지났으면 자동 모드로 전환
             # (종료일별로 각각 판정: A 종료일엔 A 선택시만 전환, B 선택시엔 무시)
             migrated = migrate_deprecated_model(loaded_model)
             if migrated != loaded_model:
@@ -3920,6 +4035,10 @@ class MainWindow(QMainWindow):
                 loaded_model = migrated
             self.gemini_model = loaded_model
             set_gemini_model(self.gemini_model)
+            # 자동 모드에서 마지막으로 확인된 모델 복원 (재확인 주기 판단용)
+            set_auto_model_state(
+                config.get("gemini_auto_model"), config.get("gemini_auto_checked")
+            )
             print(f"[로드] AI 모델: {self.gemini_model}")
 
             # AI 활성화 상태 로드
@@ -3936,7 +4055,7 @@ class MainWindow(QMainWindow):
             # 자동 백업 설정 로드
             self.auto_backup_enabled = config.get("auto_backup_enabled", True)
             self.max_backups = config.get("max_backups", 12)
-            self._last_backup_folder = config.get("last_backup_folder", "")
+            self._last_backup_folder = config.get("last_backup_folder", "") or ""
             print(
                 f"[로드] 자동 백업: {self.auto_backup_enabled}, 보관 개수: {self.max_backups}"
             )
@@ -4816,8 +4935,14 @@ class MainWindow(QMainWindow):
         try:
             if getattr(sys, "frozen", False):
                 exe_path = sys.executable
-                # start 명령어로 새 프로세스 시작
-                os.system(f'start "" "{exe_path}"')
+                # onefile 자식이 부모의 임시 압축 해제 폴더(_MEI) 환경을 물려받지 않고
+                # 새 인스턴스로 처음부터 시작하도록 PyInstaller 환경 초기화 요청.
+                # (종료 중인 부모가 단일 인스턴스 락을 놓을 때까지는 app.py가 재시도)
+                env = os.environ.copy()
+                env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+                subprocess.Popen(
+                    [exe_path], env=env, cwd=os.path.dirname(exe_path) or None
+                )
             else:
                 script_path = entry_script()
                 subprocess.Popen([sys.executable, script_path])
@@ -5450,7 +5575,8 @@ class MainWindow(QMainWindow):
             # 외부에서 받은 백업 폴더의 키가 사용자 키를 덮어쓰는 것 방지
             # (자체 백업(_export_all_characters)은 애초에 키를 기록하지 않음)
             if "ai_enabled" in backup_info:
-                self.ai_enabled = backup_info["ai_enabled"]
+                self.ai_enabled = bool(backup_info["ai_enabled"])
+                set_ai_enabled(self.ai_enabled)
 
             # 캐릭터 위젯에 감정 정보 전달
             self.update_character_relationships()
@@ -5926,7 +6052,18 @@ class MainWindow(QMainWindow):
 
         # 모델 목록 추가 (내장 목록으로 즉시 채움 - API 조회 전에도 바로 표시됨)
         current_model_index = 0
+        self.gemini_model = get_gemini_model()  # 생성 중 자동 전환됐을 수 있음
+        auto_resolved = get_auto_model_state()[0]
+
+        def _auto_label():
+            label = dict(GEMINI_MODELS)[GEMINI_AUTO_MODEL]
+            if auto_resolved:
+                label = f"{label} - 현재: {auto_resolved}"
+            return label
+
         for i, (model_id, model_name) in enumerate(GEMINI_MODELS):
+            if model_id == GEMINI_AUTO_MODEL:
+                model_name = _auto_label()
             model_combo.addItem(model_name, model_id)
             if model_id == self.gemini_model:
                 current_model_index = i
@@ -6007,8 +6144,14 @@ class MainWindow(QMainWindow):
             current_id = dialog._target_model_id or self.gemini_model
             fetched_ids = {m["id"] for m in fetched}
             builtin_ids = {mid for mid, _ in GEMINI_MODELS}
-            combo_data = [(m["id"], label_for_model(m["id"])) for m in fetched]
-            if current_id and current_id not in fetched_ids:
+            # 자동 모드는 조회 목록과 무관하게 항상 맨 위에 유지
+            combo_data = [(GEMINI_AUTO_MODEL, _auto_label())]
+            combo_data += [(m["id"], label_for_model(m["id"])) for m in fetched]
+            if (
+                current_id
+                and current_id != GEMINI_AUTO_MODEL
+                and current_id not in fetched_ids
+            ):
                 suffix = " (종료됨)" if current_id in builtin_ids else " (목록 외)"
                 combo_data.append((current_id, label_for_model(current_id) + suffix))
 
@@ -6168,78 +6311,65 @@ class MainWindow(QMainWindow):
             bridge = dialog._api_test_bridge
 
             def worker():
+                # 실제 대사 생성 요청으로 확인 (자동이면 최신 모델부터 순서대로 시험)
+                kind, model, results = "error", None, {}
                 try:
-                    # 키는 URL 쿼리 대신 헤더로 전송 (예외 메시지 키 노출 방지)
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent"
-                    print(
-                        f"[API 테스트] URL 생성 완료 (모델: {selected_model}), 길이: {len(url)}"
-                    )
-                    data = {
-                        "contents": [{"parts": [{"text": "Hi"}]}],
-                        "generationConfig": {"maxOutputTokens": 10},
-                    }
-                    req = urllib.request.Request(
-                        url,
-                        data=json.dumps(data).encode("utf-8"),
-                        headers={
-                            "Content-Type": "application/json",
-                            "x-goog-api-key": test_key,
-                        },
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(
-                        req, timeout=15, context=ai_client._ssl_context
-                    ) as response:
-                        result = json.loads(response.read().decode("utf-8"))
-                        if "candidates" in result:
-                            bridge.finished.emit(
-                                True, "✅ API 키가 정상 작동합니다!", "#5A9C85"
-                            )
-                        else:
-                            bridge.finished.emit(False, "❌ 응답 형식 오류", "#E57373")
-                except urllib.error.HTTPError as e:
-                    error_body = ""
-                    try:
-                        error_body = e.read().decode("utf-8")
-                    except Exception:
-                        pass
-                    print(f"[API 테스트] HTTP {e.code}: {error_body[:500]}")
-
-                    if e.code == 400:
-                        if "API_KEY_INVALID" in error_body:
-                            msg = "❌ API 키가 유효하지 않습니다."
-                        elif "INVALID_ARGUMENT" in error_body:
-                            msg = "❌ API 키 형식이 잘못되었습니다."
-                        else:
-                            msg = "❌ 요청 오류 (400)"
-                        bridge.finished.emit(False, msg, "#E57373")
-                    elif e.code == 403:
-                        bridge.finished.emit(
-                            False, "❌ API 키 권한이 없습니다.", "#E57373"
-                        )
-                    elif e.code == 429:
-                        bridge.finished.emit(
-                            False, "⚠️ 요청 한도 초과 (잠시 후 다시 시도)", "#E57373"
-                        )
-                    elif e.code == 404:
-                        # 모델이 없어도 키는 유효할 수 있음
-                        bridge.finished.emit(
-                            True, "✅ API 키 인증 성공 (모델 확인 필요)", "#FF9800"
-                        )
+                    if selected_model == GEMINI_AUTO_MODEL:
+                        model, results = resolve_auto_model(test_key, commit=False)
+                        kind = "auto"
                     else:
-                        bridge.finished.emit(False, f"❌ 서버 오류: {e.code}", "#E57373")
-                except urllib.error.URLError as e:
-                    print(f"[API 테스트] URLError: {e.reason}")
-                    bridge.finished.emit(
-                        False, "❌ 네트워크 오류 - 인터넷 연결을 확인하세요", "#E57373"
-                    )
+                        status, _detail = probe_gemini_model(test_key, selected_model)
+                        kind = "manual"
+                        model = selected_model if status == "ok" else None
+                        results = {selected_model: status}
                 except Exception as e:
-                    error_msg = str(e)
-                    error_type = type(e).__name__
-                    print(f"[API 테스트] {error_type}: {error_msg}")
-                    bridge.finished.emit(False, f"❌ 오류: {error_type}", "#E57373")
+                    print(f"[API 테스트] {type(e).__name__}: {e}")
+                    kind, model, results = "error", None, {}
+
+                red, orange, green = "#E57373", "#FF9800", "#5A9C85"
+                statuses = set(results.values())
+                print(f"[API 테스트] 결과: {kind} {results}")
+                if model:
+                    if kind == "auto":
+                        tested_auto_model["model"] = model
+                        msg = f"✅ 정상 작동 (자동 선택: {model}, 대사 생성 확인)"
+                    else:
+                        msg = f"✅ 정상 작동 ({model}, 대사 생성 확인)"
+                    bridge.finished.emit(True, msg, green)
+                    return
+                if "auth" in statuses:
+                    bridge.finished.emit(False, "❌ API 키가 유효하지 않습니다.", red)
+                elif "network" in statuses:
+                    bridge.finished.emit(
+                        False, "❌ 네트워크 오류 - 인터넷 연결을 확인하세요", red
+                    )
+                elif kind == "manual" and "gone" in statuses:
+                    bridge.finished.emit(
+                        False,
+                        "❌ 선택한 모델은 서비스가 종료됐습니다. '자동'을 선택하세요.",
+                        red,
+                    )
+                elif "quota" in statuses:
+                    bridge.finished.emit(
+                        False, "⚠️ 요청 한도 초과 (잠시 후 다시 시도)", orange
+                    )
+                elif "denied" in statuses:
+                    bridge.finished.emit(False, "❌ API 키 권한이 없습니다.", red)
+                elif "empty" in statuses:
+                    bridge.finished.emit(
+                        False,
+                        "❌ 모델이 빈 응답을 보냈습니다. 다른 모델을 선택하세요.",
+                        red,
+                    )
+                else:
+                    bridge.finished.emit(
+                        False, "❌ 사용할 수 있는 모델을 찾지 못했습니다.", red
+                    )
 
             threading.Thread(target=worker, daemon=True).start()
+
+        # 자동 모드 테스트에서 확인된 모델 (저장 시 반영)
+        tested_auto_model = {"model": None}
 
         test_btn.clicked.connect(test_api)
 
@@ -6282,6 +6412,9 @@ class MainWindow(QMainWindow):
                 set_gemini_api_key(new_key)
                 set_ai_enabled(new_ai_enabled)
                 set_gemini_model(new_model)
+                if new_model == GEMINI_AUTO_MODEL and tested_auto_model["model"]:
+                    # 방금 테스트에서 실제 생성이 확인된 모델을 바로 사용
+                    commit_auto_model(tested_auto_model["model"])
                 self.save_characters()
 
                 # 버튼 스타일 업데이트
@@ -6805,14 +6938,7 @@ class MainWindow(QMainWindow):
         """)
 
         # 내보내기 경로 저장 변수 (설정 파일에서 읽기)
-        last_backup = ""
-        if os.path.exists(self.config_file):
-            try:
-                with open(self.config_file, "r", encoding="utf-8") as f:
-                    config_data = json.load(f)
-                    last_backup = config_data.get("last_backup_folder", "")
-            except Exception:
-                pass
+        last_backup = getattr(self, "_last_backup_folder", "")
         self._backup_export_path = last_backup
 
         def select_export_path():
@@ -6957,14 +7083,7 @@ class MainWindow(QMainWindow):
 
         def open_backup_folder():
             # 설정 파일에서 경로 읽기
-            backup_path = ""
-            if os.path.exists(self.config_file):
-                try:
-                    with open(self.config_file, "r", encoding="utf-8") as f:
-                        config_data = json.load(f)
-                        backup_path = config_data.get("last_backup_folder", "")
-                except Exception:
-                    pass
+            backup_path = getattr(self, "_last_backup_folder", "")
 
             if backup_path and os.path.exists(backup_path):
                 try:
@@ -7132,8 +7251,7 @@ class MainWindow(QMainWindow):
                     with open(self.config_file, "r", encoding="utf-8") as f:
                         config_data = json.load(f)
                 config_data["last_backup_folder"] = folder
-                with open(self.config_file, "w", encoding="utf-8") as f:
-                    json.dump(config_data, f, ensure_ascii=False, indent=2)
+                self._write_config_atomic(config_data)
             except Exception as e:
                 print(f"백업 경로 저장 실패: {e}")
 
@@ -7284,7 +7402,7 @@ class MainWindow(QMainWindow):
 
         # Version & Release
         add_text(f"Version {__version__}")
-        add_text("Release 2026.07.30", margin_bottom=0)
+        add_text("Release 2026.11.28", margin_bottom=0)
 
         add_divider()
 

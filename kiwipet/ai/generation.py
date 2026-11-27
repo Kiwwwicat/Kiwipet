@@ -8,7 +8,15 @@ import urllib.request
 from kiwipet.ai import cache as ai_cache
 from kiwipet.ai import client as ai_client
 from kiwipet.ai.cache import add_temp_dialogue
-from kiwipet.ai.client import clean_api_key, get_gemini_model
+from kiwipet.ai.client import (
+    _PROBE_MAX_TOKENS,
+    clean_api_key,
+    ensure_auto_model,
+    extract_response_text,
+    get_effective_gemini_model,
+    handle_model_gone,
+    is_model_gone_error,
+)
 
 
 # 시간대 구분
@@ -102,10 +110,12 @@ def generate_dialogues_batch(
     background_story="",
     retry_count=0,
     existing_dialogues=None,
+    _model_retried=False,
 ):
     """
     Gemini API를 사용해 대사 일괄 생성 (비동기)
     429 에러 시 120초 후 재시도 (최대 2회)
+    모델 종료(404 등) 응답 시 사용 가능한 다른 모델을 찾아 1회 재시도
 
     Args:
         char_name_orig: 캐릭터 이름
@@ -123,6 +133,7 @@ def generate_dialogues_batch(
 
     def api_call():
         cleaned_key = ""  # 예외 핸들러가 참조 - try 진입 전 선초기화
+        model = ""  # 모델 종료 처리에서 참조 - try 진입 전 선초기화
         try:
             import re
 
@@ -334,7 +345,9 @@ def generate_dialogues_batch(
                 callback([], {}, [])
                 return
 
-            model = get_gemini_model()
+            # 자동 모드: 재확인 시점이면 사용 가능한 최신 모델 다시 확인
+            ensure_auto_model(cleaned_key)
+            model = get_effective_gemini_model()
             # 키는 URL 쿼리 대신 헤더로 전송 (예외 메시지에 URL이 실려도 키 미노출)
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             print(f"[AI] URL 생성 완료 (모델: {model}, 키 길이: {len(cleaned_key)})")
@@ -366,18 +379,8 @@ def generate_dialogues_batch(
                 candidate = result["candidates"][0]
                 print(f"[AI] candidate 키: {candidate.keys()}")
 
-                # 텍스트 추출 (여러 형식 지원)
-                text = ""
-                if "content" in candidate:
-                    content = candidate["content"]
-                    if "parts" in content and content["parts"]:
-                        text = content["parts"][0].get("text", "")
-                    elif "text" in content:
-                        text = content["text"]
-                elif "text" in candidate:
-                    text = candidate["text"]
-                elif "output" in candidate:
-                    text = candidate["output"]
+                # 텍스트 추출 (thinking 파트 제외, 여러 파트 이어 붙임, 여러 형식 지원)
+                text = extract_response_text(result)
 
                 if not text:
                     print(
@@ -541,9 +544,27 @@ def generate_dialogues_batch(
                 callback([], {}, [], True)  # 에러 플래그
 
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8") if e.fp else ""
+            error_body = e.read().decode("utf-8", "replace") if e.fp else ""
             print(f"[AI] HTTP 오류 {e.code}: {e.reason}")
             print(f"[AI] 상세: {error_body[:200]}")
+
+            # 모델 종료/없음 -> 사용 가능한 다른 모델을 찾아 1회 재시도
+            if not _model_retried and is_model_gone_error(e.code, error_body):
+                new_model = handle_model_gone(cleaned_key, model)
+                if new_model and new_model != model:
+                    print(f"[AI] 모델 '{model}' 종료 감지 -> '{new_model}'(으)로 재시도")
+                    generate_dialogues_batch(
+                        char_name_orig,
+                        personality_orig,
+                        sample_dialogues,
+                        other_chars_info,
+                        callback,
+                        background_story,
+                        retry_count,
+                        existing_dialogues,
+                        _model_retried=True,
+                    )
+                    return
 
             # 429 에러 시 재시도
             if e.code == 429 and retry_count < 2:
@@ -612,6 +633,7 @@ def generate_time_weather_dialogue(
 
     def api_call():
         cleaned_key = ""  # 예외 핸들러가 참조 - try 진입 전 선초기화
+        model = ""  # 모델 종료 처리에서 참조 - try 진입 전 선초기화
         try:
             import re
 
@@ -666,7 +688,8 @@ def generate_time_weather_dialogue(
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
                     "temperature": 0.9,
-                    "maxOutputTokens": 50,
+                    # 최신 모델은 thinking 토큰도 이 한도에 포함됨 (작으면 본문 없이 잘림)
+                    "maxOutputTokens": _PROBE_MAX_TOKENS,
                     "topP": 0.95,
                 },
             }
@@ -681,7 +704,8 @@ def generate_time_weather_dialogue(
                     callback(None)
                 return
 
-            model = get_gemini_model()
+            ensure_auto_model(cleaned_key)
+            model = get_effective_gemini_model()
             # 키는 URL 쿼리 대신 헤더로 전송 (예외 메시지에 URL이 실려도 키 미노출)
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -700,8 +724,8 @@ def generate_time_weather_dialogue(
             ) as response:
                 result = json.loads(response.read().decode("utf-8"))
 
-            if "candidates" in result and result["candidates"]:
-                text = result["candidates"][0]["content"]["parts"][0]["text"]
+            text = extract_response_text(result)
+            if text.strip():
                 dialogue = text.strip().strip('"').strip("'").strip()
 
                 # 임시 캐시에 저장
@@ -721,6 +745,13 @@ def generate_time_weather_dialogue(
         except urllib.error.HTTPError as e:
             # 429 오류 등은 조용히 실패
             print(f"[AI] 시간/계절 대사 생성 실패 (HTTP {e.code})")
+            # 모델 종료/없음이면 다음 생성부터 쓸 모델을 찾아 둠
+            try:
+                error_body = e.read().decode("utf-8", "replace") if e.fp else ""
+                if is_model_gone_error(e.code, error_body):
+                    handle_model_gone(cleaned_key, model)
+            except Exception as gone_err:
+                print(f"[AI] 모델 전환 확인 실패: {type(gone_err).__name__}")
             if callback:
                 callback(None)
         except Exception as e:
