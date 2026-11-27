@@ -205,12 +205,15 @@ from PyQt5.QtGui import (
     QImage,
 )
 
-# SSL 인증서 검증 우회 (Mac에서 인증서 문제 해결용)
+# SSL 인증서 검증 컨텍스트 (certifi CA 번들 우선, 없으면 시스템 기본)
 try:
-    _ssl_context = ssl.create_default_context()
-    _ssl_context.check_hostname = False
-    _ssl_context.verify_mode = ssl.CERT_NONE
-except:
+    try:
+        import certifi
+
+        _ssl_context = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        _ssl_context = ssl.create_default_context()
+except Exception:
     _ssl_context = None
 
 # Windows 윈도우 감지용 (선택적)
@@ -222,6 +225,100 @@ try:
     _win32_available = True
 except ImportError:
     pass
+
+
+def _enum_landing_window_rects():
+    """착지 후보 윈도우 rect 목록 (left, top, right, bottom)
+    제외: 이 앱 자신의 창, 숨김/클로킹 창, 최소화 창, 최대화/전체화면 크기 창"""
+    if not _win32_available:
+        return []
+    try:
+        import win32process
+        import win32api
+    except ImportError:
+        return []
+
+    import ctypes
+
+    own_pid = os.getpid()
+    rects = []
+
+    def is_cloaked(hwnd):
+        # 다른 가상 데스크톱 / 백그라운드 UWP 앱 등 보이지 않는 창
+        try:
+            cloaked = ctypes.c_int(0)
+            ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+            )  # 14 = DWMWA_CLOAKED
+            return cloaked.value != 0
+        except Exception:
+            return False
+
+    def enum_callback(hwnd, results):
+        try:
+            if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                return True
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            # 최소 크기 필터 + 최소화 좌표(-32000) 제외
+            if right - left <= 100 or bottom - top <= 50 or left <= -32000:
+                return True
+            # 이 앱 자신의 창 제외 (캐릭터/메인창/다이얼로그)
+            if win32process.GetWindowThreadProcessId(hwnd)[1] == own_pid:
+                return True
+            if ctypes.windll.user32.IsZoomed(hwnd):  # 최대화 창 (win32gui에는 IsZoomed 없음)
+                return True
+            # 작업 영역을 덮는 전체화면 크기 창 제외 (바탕화면, 전체화면 앱 등)
+            mon = win32api.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            w_left, w_top, w_right, w_bottom = win32api.GetMonitorInfo(mon)["Work"]
+            if (
+                left <= w_left
+                and top <= w_top
+                and right >= w_right
+                and bottom >= w_bottom
+            ):
+                return True
+            if is_cloaked(hwnd):
+                return True
+            results.append((left, top, right, bottom))
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(enum_callback, rects)
+    except Exception:
+        return []
+    return rects
+
+
+def _find_landing_window_top(rects, center_x, prev_bottom, new_bottom, floor_bottom):
+    """낙하 중 착지할 윈도우 상단(화면 y) 찾기 - 교차 판정
+    이전 프레임에 발이 창 상단보다 위(prev_bottom <= top)였고
+    이번 프레임에 상단에 닿거나 아래(top <= new_bottom)로 내려간 창 중 가장 위의 것"""
+    if new_bottom <= prev_bottom:
+        return None
+    best_top = None
+    for left, top, right, bottom in rects:
+        if not (left < center_x < right):
+            continue
+        if top >= floor_bottom:  # 바닥(작업표시줄)보다 아래 창은 무시
+            continue
+        if prev_bottom <= top <= new_bottom:
+            if best_top is None or top < best_top:
+                best_top = top
+    return best_top
+
+
+def _find_supporting_window_top(rects, center_x, feet_y, tolerance=10):
+    """윈도우 위에 서 있을 때 발밑을 받치고 있는 창 상단(화면 y) 찾기"""
+    best_top = None
+    for left, top, right, bottom in rects:
+        if not (left < center_x < right):
+            continue
+        if abs(top - feet_y) <= tolerance:
+            if best_top is None or abs(top - feet_y) < abs(best_top - feet_y):
+                best_top = top
+    return best_top
 
 # ==================== 플랫폼별 폰트 설정 ====================
 import platform
@@ -450,44 +547,390 @@ class IconButton(QPushButton):
             painter.drawLine(17, 17, 23, 23)
 
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 __author__ = "Kiwipet Team"
 
 # ==================== AI 대사 생성 (Gemini API) ====================
 # API 설정
 _gemini_api_key = None
-_gemini_model = "gemini-2.5-flash-lite"  # 기본 모델
+# 자동 모드 식별자: 사용 가능한 최신 모델을 실제 생성 테스트로 확인해 사용
+GEMINI_AUTO_MODEL = "auto"
+
+_gemini_model = GEMINI_AUTO_MODEL  # 기본: 자동
 _ai_enabled = False
 
-# 사용 가능한 Gemini 모델 목록 (무료 할당량 많은 순)
+# 선택 가능한 Gemini 모델 목록 (2026-11 공식 문서 기준 정식 출시 모델만, preview 제외)
 GEMINI_MODELS = [
     (
-        "gemini-2.5-flash-lite",
-        "Gemini 2.5 Flash Lite (기본 경량 모델, 하루에 대사 많이 만들 수 있음)",
+        GEMINI_AUTO_MODEL,
+        "자동 (권장, 지금 쓸 수 있는 최신 경량 모델을 직접 확인해 사용)",
     ),
-    ("gemini-2.5-flash", "Gemini 2.5 Flash (기본 모델, 하루 생성 횟수 보통)"),
-    ("gemini-2.5-pro", "Gemini 2.5 Pro (고성능 모델, 하루에 조금만 만들 수 있음)"),
+    ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite (최신 경량 모델, 빠름)"),
     (
-        "gemini-3-flash-preview",
-        "Gemini 3 Flash (최신 모델, 하루에 조금만 만들 수 있음)",
+        "gemini-3.1-flash-lite",
+        "Gemini 3.1 Flash Lite (경량 모델, 2027년 5월 종료 예정)",
     ),
-    (
-        "gemini-3.1-flash-lite-preview",
-        "Gemini 3.1 Flash Lite (최신 경량 모델, 하루에 조금만 만들 수 있음)",
-    ),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite (이전 경량 모델)"),
+    ("gemini-3.6-flash", "Gemini 3.6 Flash (기본 모델, 경량보다 느림)"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash (최신 고성능 모델, 가장 느림)"),
 ]
 
-# 종료 예정 Stable 모델 -> 대체 Preview 모델 매핑
-# Google 공식 종료일(최소) 당일부터 자동 전환
-# 출처: https://ai.google.dev/gemini-api/docs/deprecations
+# 종료 예정 모델 -> 자동 모드 전환 (Google 공식 종료일(최소) 당일부터)
+# 출처: https://ai.google.dev/gemini-api/docs/deprecations (2026-11-16 확인)
+# 목록(GEMINI_MODELS)에 없는 옛 모델은 load_config에서 바로 자동 모드로 전환됨
 from datetime import date as _date, timedelta as _timedelta
 
 _MODEL_DEPRECATIONS = {
-    "gemini-2.5-flash": (_date(2026, 6, 17), "gemini-3.1-flash-lite-preview"),
-    "gemini-2.5-pro": (_date(2026, 6, 17), "gemini-3.1-flash-lite-preview"),
-    "gemini-2.5-flash-lite": (_date(2026, 7, 22), "gemini-3.1-flash-lite-preview"),
+    "gemini-2.5-flash": (_date(2026, 12, 1), GEMINI_AUTO_MODEL),
+    "gemini-2.5-pro": (_date(2026, 12, 1), GEMINI_AUTO_MODEL),
+    "gemini-3.1-flash-lite": (_date(2027, 5, 7), GEMINI_AUTO_MODEL),
 }
 _DEPRECATION_GRACE_DAYS = 0
+
+# ---- 자동 모델 선택 ----
+_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+# models.list 조회 실패 시 시험할 고정 후보 (선호 순)
+_AUTO_FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+]
+_AUTO_RECHECK_DAYS = 7  # 자동 선택 모델 재확인 주기
+_AUTO_SOON_DAYS = 30  # 종료일이 이 기간 안이면 자동 후보에서 제외
+_AUTO_MAX_PROBES = 10  # 한 번에 실제 생성 테스트할 최대 모델 수
+_AUTO_RETRY_COOLDOWN = 3600  # 자동 선택 실패 후 재시도 대기(초)
+# 이름 규칙이 바뀌어 위 후보가 전부 실패할 때 마지막으로 시험하는 Google 별칭
+# (Google이 가리키는 모델을 직접 최신으로 바꿔 줌. 2026-11-21 기준 3.5-flash-lite)
+_AUTO_ALIAS_MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest"]
+# 짧은 대사용 출력 한도 (thinking 토큰 포함. flash 계열은 thinking만 1000 가까이 써서
+# 1024면 본문이 잘리거나 비는 경우가 있음 - 2026-11-21 실제 응답으로 확인)
+_PROBE_MAX_TOKENS = 4096
+_PROBE_PROMPT = "귀여운 데스크톱 펫 캐릭터가 할 법한 짧은 인사 한마디를 한국어로 15자 이내로 써줘."
+# 대사 생성용이 아닌 모델 이름에 들어가는 단어 (자동 후보에서 제외)
+_AUTO_EXCLUDE_WORDS = (
+    "preview",
+    "exp",
+    "latest",
+    "tts",
+    "image",
+    "live",
+    "embedding",
+    "audio",
+    "transcribe",
+    "robotics",
+    "computer",
+    "customtools",
+    "native",
+    "learnlm",
+    "gemma",
+    "aqa",
+    "imagen",
+    "veo",
+    "lyria",
+    "omni",
+    "nano",
+    "banana",
+    "decision",
+    "research",
+    "antigravity",
+    "vision",
+)
+
+_gemini_auto_resolved = None  # 자동 모드에서 확인된 모델 ID
+_gemini_auto_checked = None  # 마지막 확인 날짜 "YYYY-MM-DD"
+_auto_last_attempt = 0.0  # 마지막 자동 선택 시도 시각 (time.time)
+_auto_resolve_lock = threading.RLock()
+
+
+def _is_scheduled_shutdown_soon(model_id, today=None):
+    """공식 종료일이 _AUTO_SOON_DAYS 안이거나 지난 모델인지"""
+    if today is None:
+        today = _date.today()
+    info = _MODEL_DEPRECATIONS.get(model_id)
+    return bool(info) and today >= info[0] - _timedelta(days=_AUTO_SOON_DAYS)
+
+
+def _model_rank_key(model_id):
+    """자동 후보 정렬 키 (작을수록 우선). 대사 생성에 안 맞는 모델이면 None
+    우선순위: flash-lite(경량) -> flash -> 그 외, 같은 계열은 최신 버전 우선"""
+    import re
+
+    mid = (model_id or "").lower()
+    if any(w in mid for w in _AUTO_EXCLUDE_WORDS):
+        return None
+    m = re.match(r"^gemini-(\d+)(?:\.(\d+))?-([a-z][a-z0-9-]*)$", mid)
+    if not m:
+        return None
+    variant = m.group(3)
+    # 날짜/버전 접미사(-001, -09-2025 등) 붙은 ID는 제외하고 대표 ID만 사용
+    if re.search(r"-\d{2,}", variant):
+        return None
+    if variant == "flash-lite":
+        tier = 0
+    elif variant == "flash":
+        tier = 1
+    else:
+        tier = 2
+    return (tier, -int(m.group(1)), -int(m.group(2) or 0))
+
+
+def extract_response_text(result):
+    """generateContent 응답에서 본문 텍스트 추출
+    (thinking 파트는 제외하고 여러 파트로 나뉜 본문은 이어 붙임)"""
+    if not isinstance(result, dict):
+        return ""
+    candidates = result.get("candidates") or []
+    if not candidates or not isinstance(candidates[0], dict):
+        return ""
+    cand = candidates[0]
+    content = cand.get("content") or {}
+    text = ""
+    if isinstance(content, dict):
+        parts = content.get("parts") or []
+        text = "".join(
+            p.get("text", "")
+            for p in parts
+            if isinstance(p, dict) and not p.get("thought")
+        )
+        if not text:
+            text = content.get("text") or ""
+    if not text:
+        text = cand.get("text") or cand.get("output") or ""
+    return text if isinstance(text, str) else ""
+
+
+def is_model_gone_error(code, body):
+    """HTTP 오류가 '모델 종료/없음'을 뜻하는지"""
+    b = (body or "").lower()
+    if code == 404:
+        return True
+    if code == 400 and any(
+        s in b
+        for s in (
+            "not found",
+            "not_found",
+            "is not supported for generatecontent",
+            "no longer available",
+            "has been shut down",
+            "is deprecated",
+            "unknown model",
+        )
+    ):
+        return True
+    return False
+
+
+def classify_gemini_http_error(code, body):
+    """HTTP 오류 분류: auth(키 문제) / gone(모델 종료) / quota(한도) / denied(권한) / error"""
+    b = (body or "").lower()
+    if (
+        code == 401
+        or "api_key_invalid" in b
+        or "api key not valid" in b
+        or "api key expired" in b
+    ):
+        return "auth"
+    if is_model_gone_error(code, body):
+        return "gone"
+    if code == 429:
+        return "quota"
+    if code == 403:
+        return "denied"
+    return "error"
+
+
+def list_gemini_candidate_models(api_key, timeout=10):
+    """models.list로 대사 생성(generateContent)이 되는 정식 모델을 선호 순으로 반환
+    조회 실패 시 None"""
+    key = clean_api_key(api_key)
+    if not key:
+        return None
+    found = []
+    page_token = ""
+    try:
+        import urllib.parse
+
+        for _ in range(5):  # 최대 5페이지
+            url = make_safe_url(f"{_GEMINI_API_BASE}/models", key) + "&pageSize=1000"
+            if page_token:
+                url += "&pageToken=" + urllib.parse.quote(page_token, safe="")
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(
+                req, timeout=timeout, context=_ssl_context
+            ) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            for m in result.get("models") or []:
+                if not isinstance(m, dict):
+                    continue
+                if "generateContent" not in (m.get("supportedGenerationMethods") or []):
+                    continue
+                mid = str(m.get("name", "")).split("/")[-1]
+                if mid and _model_rank_key(mid) is not None and mid not in found:
+                    found.append(mid)
+            page_token = result.get("nextPageToken") or ""
+            if not page_token:
+                break
+    except Exception as e:
+        print(f"[AI 자동] 모델 목록 조회 실패: {type(e).__name__}")
+        return None
+    found.sort(key=_model_rank_key)
+    return found
+
+
+def probe_gemini_model(api_key, model, timeout=20):
+    """실제 짧은 대사 생성 요청으로 모델을 쓸 수 있는지 확인
+    반환: (status, detail)
+      ok(본문 텍스트 받음) / empty(빈 응답) / gone(모델 종료) / quota(한도 초과·무료 미지원)
+      / denied(권한 없음) / auth(키 문제) / network(연결 실패) / error"""
+    key = clean_api_key(api_key)
+    if not key:
+        return "auth", "키 없음"
+    data = {
+        "contents": [{"parts": [{"text": _PROBE_PROMPT}]}],
+        "generationConfig": {"temperature": 0.9, "maxOutputTokens": _PROBE_MAX_TOKENS},
+    }
+    try:
+        req = urllib.request.Request(
+            make_safe_url(f"{_GEMINI_API_BASE}/models/{model}:generateContent", key),
+            data=json.dumps(data).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(
+            req, timeout=timeout, context=_ssl_context
+        ) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        text = extract_response_text(result).strip()
+        if text:
+            return "ok", text[:40]
+        return "empty", str(result)[:200]
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        return classify_gemini_http_error(e.code, body), f"HTTP {e.code}"
+    except urllib.error.URLError as e:
+        return "network", str(getattr(e, "reason", ""))[:100]
+    except (TimeoutError, OSError) as e:
+        return "network", type(e).__name__
+    except Exception as e:
+        return "error", type(e).__name__
+
+
+def resolve_auto_model(api_key, exclude=(), commit=True, today=None):
+    """자동 모드: 최신 모델 후보를 순서대로 실제 생성 테스트해 처음 성공한 모델을 반환
+    반환: (model_id 또는 None, {model_id: status})
+    commit=False면 결과를 전역 상태에 반영하지 않음 (설정창 테스트용)"""
+    global _gemini_auto_resolved, _gemini_auto_checked, _auto_last_attempt
+    if today is None:
+        today = _date.today()
+    with _auto_resolve_lock:
+        if commit:
+            _auto_last_attempt = time.time()
+        listed = list_gemini_candidate_models(api_key)
+        pool = listed if listed else []
+        if not listed:
+            # 목록 조회 실패/빈 목록 -> 고정 후보로 시험
+            pool = list(_AUTO_FALLBACK_MODELS)
+        candidates = [
+            m
+            for m in pool
+            if m not in exclude and not _is_scheduled_shutdown_soon(m, today)
+        ]
+        to_probe = candidates[:_AUTO_MAX_PROBES] + [
+            m for m in _AUTO_ALIAS_MODELS if m not in exclude
+        ]
+        results = {}
+        for mid in to_probe:
+            status, _detail = probe_gemini_model(api_key, mid)
+            results[mid] = status
+            print(f"[AI 자동] 모델 확인 {mid}: {status}")
+            if status == "ok":
+                if commit:
+                    _gemini_auto_resolved = mid
+                    _gemini_auto_checked = today.isoformat()
+                return mid, results
+            if status in ("auth", "network"):
+                break  # 키 문제/연결 문제는 다른 모델로 바꿔도 같음
+        return None, results
+
+
+def get_effective_gemini_model():
+    """실제 API 호출에 쓸 모델 ID (자동 모드면 확인된 모델)"""
+    if _gemini_model == GEMINI_AUTO_MODEL:
+        return _gemini_auto_resolved or _AUTO_FALLBACK_MODELS[0]
+    return _gemini_model
+
+
+def auto_model_check_due(today=None):
+    """자동 모드에서 모델 재확인이 필요한지"""
+    if _gemini_model != GEMINI_AUTO_MODEL:
+        return False
+    if today is None:
+        today = _date.today()
+    if not _gemini_auto_resolved or not _gemini_auto_checked:
+        return True
+    try:
+        last = _date.fromisoformat(_gemini_auto_checked)
+    except (TypeError, ValueError):
+        return True
+    return (today - last).days >= _AUTO_RECHECK_DAYS or _is_scheduled_shutdown_soon(
+        _gemini_auto_resolved, today
+    )
+
+
+def ensure_auto_model(api_key):
+    """자동 모드에서 재확인 시점이면 모델 재확인 (작업 스레드에서 호출, 네트워크 사용)
+    실패 직후에는 _AUTO_RETRY_COOLDOWN 동안 재시도하지 않음"""
+    with _auto_resolve_lock:
+        if not auto_model_check_due():
+            return
+        if time.time() - _auto_last_attempt < _AUTO_RETRY_COOLDOWN:
+            return
+        resolve_auto_model(api_key)
+
+
+def handle_model_gone(api_key, failed_model):
+    """생성 중 '모델 종료' 응답을 받았을 때 호출 (작업 스레드)
+    선택 모델이 종료됐으면 자동 모드로 바꾸고, 다른 사용 가능 모델을 찾아 반환 (없으면 None)"""
+    global _gemini_model
+    with _auto_resolve_lock:
+        if _gemini_model != GEMINI_AUTO_MODEL:
+            print(f"[AI 자동] 선택한 모델 '{failed_model}' 종료 감지 -> 자동 모드로 전환")
+            _gemini_model = GEMINI_AUTO_MODEL
+        current = get_effective_gemini_model()
+        # 다른 스레드가 방금 새 모델을 찾았으면 그대로 사용
+        if current != failed_model and _gemini_auto_checked == _date.today().isoformat():
+            return current
+        if time.time() - _auto_last_attempt < 600:
+            return None  # 10분 안에 이미 찾다가 실패함
+        new_model, _ = resolve_auto_model(api_key, exclude=(failed_model,))
+        return new_model
+
+
+def commit_auto_model(model_id):
+    """설정창 테스트에서 확인된 자동 모델을 반영"""
+    global _gemini_auto_resolved, _gemini_auto_checked
+    with _auto_resolve_lock:
+        _gemini_auto_resolved = model_id
+        _gemini_auto_checked = _date.today().isoformat()
+
+
+def get_auto_model_state():
+    """(확인된 자동 모델, 마지막 확인 날짜) - 설정 저장용"""
+    return _gemini_auto_resolved, _gemini_auto_checked
+
+
+def set_auto_model_state(model_id, checked):
+    """설정 로드 시 자동 모델 상태 복원"""
+    global _gemini_auto_resolved, _gemini_auto_checked
+    with _auto_resolve_lock:
+        _gemini_auto_resolved = model_id if isinstance(model_id, str) and model_id else None
+        _gemini_auto_checked = checked if isinstance(checked, str) and checked else None
 
 
 def migrate_deprecated_model(model_id, today=None):
@@ -662,6 +1105,57 @@ def get_time_period(hour):
 def get_season_info(month):
     """월에 따른 계절/기온 정보 반환"""
     return MONTH_SEASON_INFO.get(month, ("", ""))
+
+
+def make_dialog_scrollable(dialog, min_w=360, min_h=240, frac=0.92):
+    """레이아웃이 이미 설치된 다이얼로그의 전체 내용을 스크롤 영역으로 감싼다.
+
+    창을 화면보다 작게 줄여도 내용을 스크롤로 위/아래 이동할 수 있고, 강제 최소
+    크기를 완화해 가장자리 드래그로 줄일 수 있으며, 초기 크기를 현재 모니터
+    작업영역의 frac 비율 이내로 제한해 저장/취소 버튼이 화면 밖으로 밀리지 않게 한다.
+    """
+    from PyQt5.QtWidgets import QLayout
+
+    old_layout = dialog.layout()
+    if old_layout is None:
+        return
+
+    # 기존 레이아웃(과 그 안의 모든 위젯)을 content 위젯으로 이동
+    content = QWidget()
+    content.setLayout(old_layout)
+
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    # 스크롤 영역/내용 위젯 배경을 투명 처리해 다이얼로그 배경색이 그대로 보이게
+    scroll.setStyleSheet(
+        "QScrollArea { border: none; background: transparent; }"
+        " QScrollArea > QWidget > QWidget { background: transparent; }"
+    )
+    scroll.setWidget(content)
+
+    wrapper = QVBoxLayout(dialog)
+    wrapper.setContentsMargins(0, 0, 0, 0)
+    wrapper.setSpacing(0)
+    wrapper.setSizeConstraint(QLayout.SetNoConstraint)
+    wrapper.addWidget(scroll)
+
+    dialog.setMinimumSize(min_w, min_h)
+    dialog.setMaximumSize(16777215, 16777215)
+    try:
+        screen = QApplication.primaryScreen()
+        s = dialog.screen() if hasattr(dialog, "screen") else None
+        if s is not None:
+            screen = s
+        avail = screen.availableGeometry()
+        max_w = int(avail.width() * frac)
+        max_h = int(avail.height() * frac)
+        hint = content.sizeHint()
+        w = max(min_w, min(hint.width() + 4, max_w))
+        h = max(min_h, min(hint.height() + 4, max_h))
+        dialog.resize(w, h)
+    except Exception:
+        pass
 
 
 def clean_api_key(api_key):
@@ -935,6 +1429,7 @@ def generate_dialogues_batch(
     background_story="",
     retry_count=0,
     existing_dialogues=None,
+    _model_retried=False,
 ):
     """
     Gemini API를 사용해 대사 일괄 생성 (비동기)
@@ -1245,7 +1740,9 @@ def generate_dialogues_batch(
                 callback([], {}, [])
                 return
 
-            model = get_gemini_model()
+            # 자동 모드: 재확인 시점이면 사용 가능한 최신 모델 다시 확인
+            ensure_auto_model(cleaned_key)
+            model = get_effective_gemini_model()
             url = make_safe_url(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 cleaned_key,
@@ -1276,18 +1773,8 @@ def generate_dialogues_batch(
                 candidate = result["candidates"][0]
                 print(f"[AI] candidate 키: {candidate.keys()}")
 
-                # 텍스트 추출 (여러 형식 지원)
-                text = ""
-                if "content" in candidate:
-                    content = candidate["content"]
-                    if "parts" in content and content["parts"]:
-                        text = content["parts"][0].get("text", "")
-                    elif "text" in content:
-                        text = content["text"]
-                elif "text" in candidate:
-                    text = candidate["text"]
-                elif "output" in candidate:
-                    text = candidate["output"]
+                # 텍스트 추출 (thinking 파트 제외, 여러 파트 이어 붙임, 여러 형식 지원)
+                text = extract_response_text(result)
 
                 if not text:
                     print(
@@ -1449,6 +1936,24 @@ def generate_dialogues_batch(
             print(f"[AI] HTTP 오류 {e.code}: {e.reason}")
             print(f"[AI] 상세: {error_body[:200]}")
 
+            # 모델 종료/없음 -> 사용 가능한 다른 모델을 찾아 1회 재시도
+            if not _model_retried and is_model_gone_error(e.code, error_body):
+                new_model = handle_model_gone(cleaned_key, model)
+                if new_model and new_model != model:
+                    print(f"[AI] 모델 '{model}' 종료 감지 -> '{new_model}'(으)로 재시도")
+                    generate_dialogues_batch(
+                        char_name_orig,
+                        personality_orig,
+                        sample_dialogues,
+                        other_chars_info,
+                        callback,
+                        background_story,
+                        retry_count,
+                        existing_dialogues,
+                        _model_retried=True,
+                    )
+                    return
+
             # 429 에러 시 재시도
             if e.code == 429 and retry_count < 2:
                 wait_time = 120  # 2분 대기
@@ -1570,7 +2075,8 @@ def generate_time_weather_dialogue(
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
                     "temperature": 0.9,
-                    "maxOutputTokens": 50,
+                    # 최신 모델은 thinking 토큰도 이 한도에 포함됨 (작으면 본문 없이 잘림)
+                    "maxOutputTokens": _PROBE_MAX_TOKENS,
                     "topP": 0.95,
                 },
             }
@@ -1585,7 +2091,8 @@ def generate_time_weather_dialogue(
                     callback(None)
                 return
 
-            model = get_gemini_model()
+            ensure_auto_model(cleaned_key)
+            model = get_effective_gemini_model()
             url = make_safe_url(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 cleaned_key,
@@ -1603,8 +2110,8 @@ def generate_time_weather_dialogue(
             ) as response:
                 result = json.loads(response.read().decode("utf-8"))
 
-            if "candidates" in result and result["candidates"]:
-                text = result["candidates"][0]["content"]["parts"][0]["text"]
+            text = extract_response_text(result)
+            if text.strip():
                 dialogue = text.strip().strip('"').strip("'").strip()
 
                 # 임시 캐시에 저장
@@ -1624,6 +2131,13 @@ def generate_time_weather_dialogue(
         except urllib.error.HTTPError as e:
             # 429 오류 등은 조용히 실패
             print(f"[AI] 시간/계절 대사 생성 실패 (HTTP {e.code})")
+            # 모델 종료/없음이면 다음 생성부터 쓸 모델을 찾아 둠
+            try:
+                error_body = e.read().decode("utf-8", "replace") if e.fp else ""
+                if is_model_gone_error(e.code, error_body):
+                    handle_model_gone(cleaned_key, model)
+            except Exception as gone_err:
+                print(f"[AI] 모델 전환 확인 실패: {type(gone_err).__name__}")
             if callback:
                 callback(None)
         except Exception as e:
@@ -2504,7 +3018,7 @@ class CharacterWidget(QWidget):
 
         # 낙하 중이면 윈도우 위 착지 감지
         if self.velocity_y > 0 and not self.on_window:
-            window_top = self.detect_window_below(new_x, new_y)
+            window_top = self.detect_window_below(new_x, new_y, prev_y=y, ground=ground)
             if window_top is not None and new_y >= window_top:
                 # 윈도우 위에 착지
                 self.on_window = True
@@ -2655,6 +3169,15 @@ class CharacterWidget(QWidget):
         """창 위에 있는지 확인하고 자동으로 떨어지기"""
         # 윈도우 위에 있다가 가장자리를 벗어나면 떨어지기
         if self.on_window:
+            # 점프 중에는 검사하지 않음 (착지 높이는 window_top 유지)
+            if not self.on_ground:
+                return
+            # 서 있는 동안은 5프레임마다만 검사 (EnumWindows 비용 절감)
+            self._window_check_counter = (
+                getattr(self, "_window_check_counter", 0) + 1
+            ) % 5
+            if self._window_check_counter != 0:
+                return
             # 현재 위치에서 윈도우가 여전히 있는지 확인
             window_top = self.detect_window_below(self.x(), self.y())
             if window_top is None or abs(window_top - self.window_top) > 10:
@@ -2663,42 +3186,34 @@ class CharacterWidget(QWidget):
                 self.window_top = 0
                 self.on_ground = False
 
-    def detect_window_below(self, x, y):
-        """현재 위치 아래에 윈도우가 있는지 감지"""
+    def detect_window_below(self, x, y, prev_y=None, ground=None):
+        """윈도우 착지/지지 감지 - 캐릭터 위젯 y(상단) 기준 값 반환
+        prev_y가 있으면 낙하 교차 판정(이전 프레임 y -> 이번 y 사이에 창 상단 통과),
+        없으면 현재 서 있는 창이 발밑에 아직 있는지 판정"""
         if not _win32_available:
             return None
 
         try:
-            windows = []
+            rects = _enum_landing_window_rects()
+            if not rects:
+                return None
 
-            def enum_callback(hwnd, results):
-                if win32gui.IsWindowVisible(hwnd):
-                    rect = win32gui.GetWindowRect(hwnd)
-                    # rect = (left, top, right, bottom)
-                    if (
-                        rect[2] - rect[0] > 100 and rect[3] - rect[1] > 50
-                    ):  # 최소 크기 필터
-                        results.append((hwnd, rect))
-                return True
-
-            win32gui.EnumWindows(enum_callback, windows)
-
-            # 캐릭터 위치 기준으로 아래에 있는 윈도우 찾기
+            h = self.height()
             char_center_x = x + self.width() // 2
-            char_bottom = y + self.height()
 
-            best_window_top = None
+            if prev_y is not None:
+                if ground is None:
+                    ground = self.get_current_ground_level(x)
+                top = _find_landing_window_top(
+                    rects, char_center_x, prev_y + h, y + h, ground + h
+                )
+            else:
+                top = _find_supporting_window_top(rects, char_center_x, y + h)
 
-            for hwnd, rect in windows:
-                left, top, right, bottom = rect
-                # 캐릭터가 윈도우의 x 범위 안에 있고, 윈도우 상단이 캐릭터 아래에 있을 때
-                if left < char_center_x < right:
-                    if top > char_bottom and top < self.ground_level:
-                        if best_window_top is None or top < best_window_top:
-                            best_window_top = top - self.height()  # 캐릭터 발 위치
-
-            return best_window_top
-        except:
+            if top is None:
+                return None
+            return top - h  # 창 상단(화면 y) -> 캐릭터 위젯 y
+        except Exception:
             return None
 
     def mousePressEvent(self, event):
@@ -6219,6 +6734,8 @@ class PersonalityDialog(QDialog):
         for edit in self.dialogue_edits:
             text = edit.text().strip()
             result.append(text if text else "")
+        # 입력칸(3개) 밖의 4번째 이후 기본 대사는 그대로 유지
+        result.extend(list(self.dialogues[len(self.dialogue_edits) :]))
         return result
 
 
@@ -8081,12 +8598,19 @@ class MainWindow(QMainWindow):
         self.relationships = {}  # {(char_id1, char_id2): 'relationship_type'}
         self.dialogues = {}  # {char_id: {'기본': [...], 'char_0': [...], ...}}
         self.gemini_api_key = ""  # Gemini API 키
-        self.gemini_model = "gemini-2.5-flash-lite"  # Gemini 모델
+        self.gemini_model = GEMINI_AUTO_MODEL  # Gemini 모델 (기본: 자동)
         self.ai_enabled = False  # AI 활성화 상태
 
         # 자동 백업 설정
         self.auto_backup_enabled = True  # 기본: 켜짐
         self.max_backups = 12  # 기본: 12개 유지
+        self.last_backup_folder = ""  # 마지막 개별 백업 폴더 (설정 파일에 저장)
+
+        # 설정 파일 손상 감지 시 이번 실행 동안 모든 저장 차단 (원본 덮어쓰기 방지)
+        self._config_load_failed = False
+        # 마지막으로 정상 읽은 캐릭터 이미지 {char_id: (image_b64, image_ext)}
+        # (이미지 파일 읽기 실패 시 저장에서 캐릭터가 빠지는 것 방지)
+        self._last_good_images = {}
 
         # AI 대사 생성 완료 큐 (스레드 안전)
         self._ai_complete_queue = []
@@ -9557,6 +10081,7 @@ class MainWindow(QMainWindow):
         # 캐릭터 데이터 삭제
         if char_id in self.character_data:
             del self.character_data[char_id]
+        self._last_good_images.pop(char_id, None)
 
         # 카드 위젯 삭제
         for i in range(self.scroll_layout.count()):
@@ -10093,6 +10618,11 @@ class MainWindow(QMainWindow):
                 # 성격이 새로 추가되었는지 확인
                 personality_added = new_personality and not current_personality
 
+                # 대사 저장 (기본 대사만 교체, 상호작용 대사 char_X 키는 유지)
+                if char_id not in self.dialogues:
+                    self.dialogues[char_id] = {}
+                self.dialogues[char_id]["기본"] = new_dialogues
+
                 # 캐릭터 위젯에 성격 정보 업데이트
                 for char in self.characters:
                     if char.char_id == char_id:
@@ -10100,7 +10630,7 @@ class MainWindow(QMainWindow):
                         char.background_story = new_background_story
                         char.nicknames = new_nicknames
                         char.char_name = char_name
-                        char.dialogues = {"기본": new_dialogues}
+                        char.dialogues = self.dialogues[char_id]
                         char.stories = new_stories
                         break
 
@@ -10111,11 +10641,6 @@ class MainWindow(QMainWindow):
                 self.character_data[char_id]["background_story"] = new_background_story
                 self.character_data[char_id]["nicknames"] = new_nicknames
                 self.character_data[char_id]["stories"] = new_stories
-
-                # 대사 저장
-                if char_id not in self.dialogues:
-                    self.dialogues[char_id] = {}
-                self.dialogues[char_id]["기본"] = new_dialogues
 
                 # 수동 대사를 AI 캐시에 동기화
                 sync_dialogues_to_ai_cache(char_id, self.dialogues[char_id])
@@ -10570,6 +11095,7 @@ class MainWindow(QMainWindow):
                     "interaction": interaction,
                     "fallback": fallback,
                     "is_error": is_error,  # 에러 플래그
+                    "mode": "cache",  # 요청 시점의 생성 모드 (체인별 분리)
                     "_has_more_cache": has_more,  # 다음 처리 여부 전달
                 }
             )
@@ -10894,6 +11420,7 @@ class MainWindow(QMainWindow):
                             "interaction": interaction if interaction else {},
                             "fallback": fallback if fallback else [],
                             "is_error": is_error,  # 에러 플래그
+                            "mode": "generate_now",  # 요청 시점의 생성 모드 (체인별 분리)
                         }
                     )
                 except Exception as e:
@@ -10928,9 +11455,12 @@ class MainWindow(QMainWindow):
         if not self._ai_complete_queue:
             return
 
+        mode = None
         try:
             # 큐에서 하나 꺼내기
             item = self._ai_complete_queue.pop(0)
+            # 요청 시점에 기록된 모드 사용 (여러 생성 체인이 동시에 돌아도 섞이지 않게)
+            mode = item.get("mode", self._current_ai_mode)
             char_id = item.get("char_id")
             solo = item.get("solo", []) or []
             interaction = item.get("interaction", {}) or {}
@@ -11105,7 +11635,7 @@ class MainWindow(QMainWindow):
                     break
 
             # 모드에 따라 다음 처리 (에러여도 다음 캐릭터로 진행)
-            if self._current_ai_mode == "generate_now":
+            if mode == "generate_now":
                 self._generate_now_index += 1
                 if self._generate_now_index < len(self._generate_now_queue):
                     total = len(self._generate_now_queue)
@@ -11116,43 +11646,51 @@ class MainWindow(QMainWindow):
                 else:
                     print("[AI] 즉시 대사 생성 완료")
                     self._is_generating_now = False
-                    self._current_ai_mode = None
+                    if self._current_ai_mode == mode:
+                        self._current_ai_mode = None
                     if self._generate_now_btn:
                         self._generate_now_btn.setEnabled(True)
                         self._generate_now_btn.setText("즉시 대사 생성")
 
-            elif self._current_ai_mode == "uncached":
+            elif mode == "uncached":
                 self._uncached_index += 1
                 if self._uncached_index < len(self._uncached_queue):
                     QTimer.singleShot(60000, self._process_next_uncached)
-                else:
+                elif self._current_ai_mode == mode:
                     self._current_ai_mode = None
 
-            elif self._current_ai_mode == "cache":
+            elif mode == "cache":
                 # _has_more_cache 확인하여 다음 캐릭터 처리
                 if item.get("_has_more_cache", False):
                     QTimer.singleShot(60000, self._process_next_ai_cache)
+                elif self._current_ai_mode == mode:
+                    self._current_ai_mode = None
 
-            elif self._current_ai_mode == "single":
-                self._current_ai_mode = None
+            elif mode == "single":
+                if self._current_ai_mode == mode:
+                    self._current_ai_mode = None
                 self.update_ai_timer_interval()
 
-            elif self._current_ai_mode == "add":
+            elif mode == "add":
                 # _has_more_add 확인하여 다음 캐릭터 처리
                 if item.get("_has_more_add", False):
                     QTimer.singleShot(60000, self._process_next_ai_add)
+                elif self._current_ai_mode == mode:
+                    self._current_ai_mode = None
 
         except Exception as e:
             print(f"[AI] 큐 처리 중 오류: {type(e).__name__}: {e}")
-            # 오류가 발생해도 계속 진행
-            self._is_generating_now = False
-            self._current_ai_mode = None
-            if hasattr(self, "_generate_now_btn") and self._generate_now_btn:
-                try:
-                    self._generate_now_btn.setEnabled(True)
-                    self._generate_now_btn.setText("즉시 대사 생성")
-                except:
-                    pass
+            # 오류가 발생해도 계속 진행 (즉시 생성 체인의 항목일 때만 버튼 상태 복구)
+            if mode in (None, "generate_now"):
+                self._is_generating_now = False
+                if hasattr(self, "_generate_now_btn") and self._generate_now_btn:
+                    try:
+                        self._generate_now_btn.setEnabled(True)
+                        self._generate_now_btn.setText("즉시 대사 생성")
+                    except:
+                        pass
+            if self._current_ai_mode == mode:
+                self._current_ai_mode = None
 
     def regenerate_ai_cache(self):
         """AI 대사 캐시 재생성/추가
@@ -11283,6 +11821,7 @@ class MainWindow(QMainWindow):
                     "interaction": interaction,
                     "fallback": fallback,
                     "is_error": is_error,  # 에러 플래그
+                    "mode": "uncached",  # 요청 시점의 생성 모드 (체인별 분리)
                 }
             )
 
@@ -11368,6 +11907,7 @@ class MainWindow(QMainWindow):
                     "interaction": interaction,
                     "fallback": fallback,
                     "is_error": is_error,  # 에러 플래그
+                    "mode": "single",  # 요청 시점의 생성 모드 (체인별 분리)
                 }
             )
 
@@ -11487,6 +12027,7 @@ class MainWindow(QMainWindow):
                     "interaction": interaction,
                     "fallback": fallback,
                     "is_error": is_error,  # 에러 플래그
+                    "mode": "add",  # 요청 시점의 생성 모드 (체인별 분리)
                     "_has_more_add": has_more,  # 다음 처리 여부 전달
                 }
             )
@@ -11516,8 +12057,37 @@ class MainWindow(QMainWindow):
             # 강제 종료 방지
             print(f"[오류] check_collisions 에러: {e}")
 
+    def _write_config_atomic(self, config):
+        """설정 파일 원자적 저장 (임시 파일에 쓰고 fsync 후 교체)"""
+        import json
+
+        if getattr(self, "_config_load_failed", False):
+            print("[저장 차단] 설정 파일 손상 감지됨 - 이번 실행에서는 저장하지 않음")
+            return False
+
+        tmp_path = self.config_file + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(config, f, ensure_ascii=False, indent=2)
+                f.flush()  # 강제 플러시
+                os.fsync(f.fileno())  # 디스크에 강제 쓰기
+            os.replace(tmp_path, self.config_file)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        return True
+
     def save_characters(self):
         """캐릭터 설정 저장"""
+        # 설정 파일 손상 감지 시 저장 차단 (손상 원본/백업 보호)
+        if getattr(self, "_config_load_failed", False):
+            print("[저장 차단] 설정 파일 손상 감지됨 - 이번 실행에서는 저장하지 않음")
+            return
+
         # 복원 후에는 저장하지 않음 (복원된 파일 보호)
         if getattr(self, "_skip_save_on_close", False):
             print("[저장 스킵] 복원 모드 - 저장하지 않음")
@@ -11567,6 +12137,9 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 print(f"[저장] 기존 캐시 로드 실패: {e}")
 
+        # 생성 중 선택 모델이 종료돼 자동 모드로 바뀌었을 수 있으므로 전역 값과 동기화
+        self.gemini_model = get_gemini_model()
+
         config = {
             "char_id_counter": self.char_id_counter,
             "characters": [],
@@ -11574,6 +12147,8 @@ class MainWindow(QMainWindow):
             "dialogues": {},
             "gemini_api_key": self.gemini_api_key,  # API 키 저장
             "gemini_model": self.gemini_model,  # AI 모델 저장
+            "gemini_auto_model": get_auto_model_state()[0],  # 자동 모드 확인 모델
+            "gemini_auto_checked": get_auto_model_state()[1],  # 자동 모드 확인 날짜
             "ai_enabled": self.ai_enabled,  # AI 활성화 상태 저장
             "ai_dialogues_cache": ai_cache_to_save,  # AI 대사 캐시 저장
             "selected_monitor": getattr(
@@ -11583,6 +12158,9 @@ class MainWindow(QMainWindow):
                 self, "auto_backup_enabled", True
             ),  # 자동 백업 설정
             "max_backups": getattr(self, "max_backups", 12),  # 백업 보관 개수
+            "last_backup_folder": getattr(
+                self, "last_backup_folder", ""
+            ),  # 마지막 개별 백업 폴더
         }
 
         # 관계 정보 저장 (정규화된 형식: {"min_id,max_id": {id1: "감정", id2: "감정"}})
@@ -11632,14 +12210,32 @@ class MainWindow(QMainWindow):
 
         print(f"[저장] 대사 수: {len(config['dialogues'])}")
 
+        if not hasattr(self, "_last_good_images"):
+            self._last_good_images = {}
+
         for char_id, data in self.character_data.items():
             # 이미지를 base64로 인코딩하여 저장
             import base64
 
             try:
                 print(f"[저장] 캐릭터 {char_id}: {data.get('name', '이름없음')}")
-                with open(data["image_path"], "rb") as f:
-                    image_data = base64.b64encode(f.read()).decode("utf-8")
+                try:
+                    with open(data["image_path"], "rb") as f:
+                        image_data = base64.b64encode(f.read()).decode("utf-8")
+                    image_ext = os.path.splitext(data["image_path"])[1]
+                    self._last_good_images[char_id] = (image_data, image_ext)
+                except Exception as img_err:
+                    # 이미지 읽기 실패 -> 마지막 정상 이미지로 대체
+                    fallback = self._last_good_images.get(char_id)
+                    if not fallback:
+                        print(
+                            f"[저장 중단] 캐릭터 {char_id} 이미지 읽기 실패, 대체 이미지 없음 - 캐릭터 누락 방지를 위해 이번 저장 취소: {img_err}"
+                        )
+                        return
+                    image_data, image_ext = fallback
+                    print(
+                        f"[저장] 캐릭터 {char_id} 이미지 읽기 실패 - 마지막 정상 이미지 사용: {img_err}"
+                    )
 
                 config["characters"].append(
                     {
@@ -11650,7 +12246,7 @@ class MainWindow(QMainWindow):
                         "bubble_size": data.get("bubble_size", 100),
                         "facing_direction": data["facing_direction"],
                         "image_data": image_data,
-                        "image_ext": os.path.splitext(data["image_path"])[1],
+                        "image_ext": image_ext,
                         "is_active": data.get("is_active", True),
                         "personality": data.get("personality", ""),
                         "nicknames": data.get("nicknames", {}),
@@ -11667,10 +12263,8 @@ class MainWindow(QMainWindow):
                 print(f"[오류] 캐릭터 {char_id} 저장 실패: {e}")
 
         try:
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(config, f, ensure_ascii=False, indent=2)
-                f.flush()  # 강제 플러시
-                os.fsync(f.fileno())  # 디스크에 강제 쓰기
+            if not self._write_config_atomic(config):
+                return
 
             file_size = os.path.getsize(self.config_file)
             file_size_mb = file_size / (1024 * 1024)
@@ -11694,6 +12288,16 @@ class MainWindow(QMainWindow):
             return
 
         if not os.path.exists(self.config_file):
+            return
+
+        # 현재 설정 파일이 정상 JSON이 아니면 백업하지 않음 (정상 백업이 밀려나는 것 방지)
+        try:
+            import json
+
+            with open(self.config_file, "r", encoding="utf-8") as f:
+                json.load(f)
+        except Exception as e:
+            print(f"[백업] 설정 파일이 정상 JSON이 아님 - 자동 백업 건너뜀: {e}")
             return
 
         try:
@@ -11948,6 +12552,37 @@ class MainWindow(QMainWindow):
         """기본 아이콘 직접 생성 (더 이상 사용 안 함)"""
         pass
 
+    def _handle_corrupt_config(self):
+        """설정 파일 손상 시: 원본 보존 + 이번 실행 저장 차단 + 사용자 안내"""
+        import shutil
+        from datetime import datetime
+
+        self._config_load_failed = True
+        corrupt_path = (
+            f"{self.config_file}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        try:
+            shutil.copy2(self.config_file, corrupt_path)
+            print(f"[로드 오류] 손상된 설정 파일 원본 보존: {corrupt_path}")
+            preserved_msg = (
+                f"원본은 아래 이름으로 보존했습니다:\n{os.path.basename(corrupt_path)}"
+            )
+        except Exception as e:
+            print(f"[로드 오류] 손상 파일 복사 실패: {e}")
+            preserved_msg = "원본 파일은 덮어쓰지 않고 그대로 두었습니다."
+
+        backup_dir = os.path.join(os.path.dirname(self.config_file), "backups")
+        msg = (
+            "설정 파일(kiwipet_config.json)이 손상되어 불러오지 못했습니다.\n\n"
+            f"{preserved_msg}\n\n"
+            f"백업 폴더({backup_dir})의 자동 백업으로 복원할 수 있습니다.\n"
+            "(설정 > 백업 복원 > '데이터 복원하기' 후 프로그램을 다시 켜주세요)\n\n"
+            "원본을 덮어쓰지 않도록 이번 실행에서는 설정이 저장되지 않습니다."
+        )
+        QTimer.singleShot(
+            0, lambda: QMessageBox.warning(self, "설정 파일 손상", msg)
+        )
+
     def load_characters(self):
         """캐릭터 설정 로드"""
         print(f"[로드 시작] 설정 파일: {self.config_file}")
@@ -11974,9 +12609,12 @@ class MainWindow(QMainWindow):
             try:
                 with open(self.config_file, "r", encoding="utf-8") as f:
                     config = json.load(f)
+                if not isinstance(config, dict):
+                    raise ValueError("설정 파일 최상위가 객체가 아님")
                 print("[로드] 설정 파일 읽기 성공")
-            except json.JSONDecodeError as e:
-                print(f"[로드 오류] JSON 파싱 실패: {e}")
+            except Exception as e:
+                print(f"[로드 오류] 설정 파일 읽기/파싱 실패: {e}")
+                self._handle_corrupt_config()
                 return
 
             self.char_id_counter = config.get("char_id_counter", 0)
@@ -11990,15 +12628,21 @@ class MainWindow(QMainWindow):
                 print("[로드] API 키 로드됨")
 
             # AI 모델 로드
-            loaded_model = config.get("gemini_model", "gemini-2.5-flash-lite")
-            # 1단계: 이미 목록에서 빠진 옛 모델(1.5-flash 등) -> 기본값
+            loaded_model = config.get("gemini_model", GEMINI_AUTO_MODEL)
+            # 1단계: 목록에서 빠진 옛 모델(1.5/2.0/2.5-flash/preview 등) -> 자동 모드
             valid_model_ids = [m[0] for m in GEMINI_MODELS]
             if loaded_model not in valid_model_ids:
                 print(
-                    f"[로드] 종료/미지원 모델 감지 '{loaded_model}' -> 기본 모델로 전환"
+                    f"[로드] 종료/미지원 모델 감지 '{loaded_model}' -> 자동 모드로 전환"
                 )
-                loaded_model = "gemini-2.5-flash-lite"
-            # 2단계: 현재 선택된 모델이 종료일 지났으면 대체 Preview로 전환
+                loaded_model = GEMINI_AUTO_MODEL
+            # 1.3.0 이하에서 만든 설정(자동 모드가 없던 때)은 한 번 자동 모드로 올림
+            # -> 옛 기본값(2.5-flash-lite)에 머물지 않고 최신 모델을 쓰게 됨.
+            #    1.3.1에서 저장한 뒤에는 이 키가 생기므로 사용자가 고른 모델을 그대로 둠
+            elif "gemini_auto_model" not in config and loaded_model != GEMINI_AUTO_MODEL:
+                print(f"[로드] 이전 버전 설정 '{loaded_model}' -> 자동 모드로 전환")
+                loaded_model = GEMINI_AUTO_MODEL
+            # 2단계: 현재 선택된 모델이 종료일 지났으면 자동 모드로 전환
             # (종료일별로 각각 판정: A 종료일엔 A 선택시만 전환, B 선택시엔 무시)
             migrated = migrate_deprecated_model(loaded_model)
             if migrated != loaded_model:
@@ -12008,6 +12652,10 @@ class MainWindow(QMainWindow):
                 loaded_model = migrated
             self.gemini_model = loaded_model
             set_gemini_model(self.gemini_model)
+            # 자동 모드에서 마지막으로 확인된 모델 복원 (재확인 주기 판단용)
+            set_auto_model_state(
+                config.get("gemini_auto_model"), config.get("gemini_auto_checked")
+            )
             print(f"[로드] AI 모델: {self.gemini_model}")
 
             # AI 활성화 상태 로드
@@ -12020,6 +12668,7 @@ class MainWindow(QMainWindow):
             print(
                 f"[로드] 자동 백업: {self.auto_backup_enabled}, 보관 개수: {self.max_backups}"
             )
+            self.last_backup_folder = config.get("last_backup_folder", "") or ""
 
             # 타이머 상태 업데이트
             if hasattr(self, "auto_backup_timer"):
@@ -12173,6 +12822,12 @@ class MainWindow(QMainWindow):
 
                     image_path = os.path.join(
                         temp_dir, f"char_{char_id}{char_config['image_ext']}"
+                    )
+
+                    # 마지막 정상 이미지로 기억 (이후 저장 시 이미지 읽기 실패 대비)
+                    self._last_good_images[char_id] = (
+                        char_config["image_data"],
+                        char_config["image_ext"],
                     )
 
                     # base64 디코딩하여 이미지 저장
@@ -12668,6 +13323,7 @@ class MainWindow(QMainWindow):
         btn_layout.addWidget(apply_btn)
         layout.addLayout(btn_layout)
 
+        make_dialog_scrollable(dialog)
         dialog.exec_()
 
     def apply_monitor_setting(self, dialog):
@@ -12992,7 +13648,7 @@ class MainWindow(QMainWindow):
                 "character_order": character_order,  # 순서 정보 추가
                 "relationships": {},
                 "ai_enabled": self.ai_enabled,
-                "gemini_api_key": self.gemini_api_key,
+                # API 키는 보안상 백업에 포함하지 않음
             }
 
             for key, value in self.relationships.items():
@@ -13460,11 +14116,10 @@ class MainWindow(QMainWindow):
                         )
                     delattr(char, "_pending_dialogues_keys")
 
-            # API 설정 복원
-            if backup_info.get("gemini_api_key"):
-                self.gemini_api_key = backup_info["gemini_api_key"]
+            # API 설정 복원 (API 키는 백업에서 복원하지 않음 - 예전 백업에 키가 있어도 무시)
             if "ai_enabled" in backup_info:
-                self.ai_enabled = backup_info["ai_enabled"]
+                self.ai_enabled = bool(backup_info["ai_enabled"])
+                set_ai_enabled(self.ai_enabled)
 
             # 캐릭터 위젯에 감정 정보 전달
             self.update_character_relationships()
@@ -13880,7 +14535,11 @@ class MainWindow(QMainWindow):
 
         # 모델 목록 추가
         current_model_index = 0
+        self.gemini_model = get_gemini_model()  # 생성 중 자동 전환됐을 수 있음
+        auto_resolved = get_auto_model_state()[0]
         for i, (model_id, model_name) in enumerate(GEMINI_MODELS):
+            if model_id == GEMINI_AUTO_MODEL and auto_resolved:
+                model_name = f"{model_name} - 현재: {auto_resolved}"
             model_combo.addItem(model_name, model_id)
             if model_id == self.gemini_model:
                 current_model_index = i
@@ -13953,9 +14612,6 @@ class MainWindow(QMainWindow):
             print(
                 f"[API 테스트] 원본 길이: {original_len}, 정리 후 길이: {cleaned_len}"
             )
-            print(
-                f"[API 테스트] 키 시작: {test_key[:15] if len(test_key) >= 15 else test_key}..."
-            )
 
             # 길이가 줄어들었으면 특수문자가 있었던 것
             if original_len != cleaned_len:
@@ -13983,84 +14639,84 @@ class MainWindow(QMainWindow):
             )
             QApplication.processEvents()
 
-            try:
-                import urllib.request
+            # 실제 대사 생성 요청으로 확인 (자동이면 최신 모델부터 순서대로 시험)
+            # 네트워크 대기로 창이 멈추지 않게 작업 스레드에서 실행
+            selected_model = model_combo.currentData()
+            test_btn.setEnabled(False)
+            state = {"done": False, "kind": "error", "model": None, "results": {}}
 
-                # URL 직접 구성 (선택된 모델 사용)
-                selected_model = model_combo.currentData()
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent?key={test_key}"
-                print(
-                    f"[API 테스트] URL 생성 완료 (모델: {selected_model}), 길이: {len(url)}"
-                )
-                data = {
-                    "contents": [{"parts": [{"text": "Hi"}]}],
-                    "generationConfig": {"maxOutputTokens": 10},
-                }
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(data).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(
-                    req, timeout=15, context=_ssl_context
-                ) as response:
-                    result = json.loads(response.read().decode("utf-8"))
-                    if "candidates" in result:
-                        test_result.setText("✅ API 키가 정상 작동합니다!")
-                        test_result.setStyleSheet(
-                            "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #5A9C85;"
-                        )
-                    else:
-                        test_result.setText("❌ 응답 형식 오류")
-                        test_result.setStyleSheet(
-                            "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #E57373;"
-                        )
-            except urllib.error.HTTPError as e:
-                error_body = ""
+            def worker():
                 try:
-                    error_body = e.read().decode("utf-8")
-                except:
-                    pass
-                print(f"[API 테스트] HTTP {e.code}: {error_body[:500]}")
-
-                if e.code == 400:
-                    if "API_KEY_INVALID" in error_body:
-                        test_result.setText("❌ API 키가 유효하지 않습니다.")
-                    elif "INVALID_ARGUMENT" in error_body:
-                        test_result.setText("❌ API 키 형식이 잘못되었습니다.")
+                    if selected_model == GEMINI_AUTO_MODEL:
+                        mid, results = resolve_auto_model(test_key, commit=False)
+                        state.update(kind="auto", model=mid, results=results)
                     else:
-                        test_result.setText("❌ 요청 오류 (400)")
-                elif e.code == 403:
-                    test_result.setText("❌ API 키 권한이 없습니다.")
-                elif e.code == 429:
-                    test_result.setText("⚠️ 요청 한도 초과 (잠시 후 다시 시도)")
-                elif e.code == 404:
-                    # 모델이 없어도 키는 유효할 수 있음
-                    test_result.setText("✅ API 키 인증 성공 (모델 확인 필요)")
-                    test_result.setStyleSheet(
-                        "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #FF9800;"
-                    )
+                        status, _detail = probe_gemini_model(test_key, selected_model)
+                        state.update(
+                            kind="manual",
+                            model=selected_model if status == "ok" else None,
+                            results={selected_model: status},
+                        )
+                except Exception as e:
+                    print(f"[API 테스트] {type(e).__name__}: {e}")
+                    state.update(kind="error", model=None, results={})
+                state["done"] = True
+
+            def show_result():
+                red = "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #E57373;"
+                orange = "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #FF9800;"
+                green = "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #5A9C85;"
+                statuses = set(state["results"].values())
+                print(f"[API 테스트] 결과: {state['kind']} {state['results']}")
+                if state["model"]:
+                    if state["kind"] == "auto":
+                        tested_auto_model["model"] = state["model"]
+                        text = f"✅ 정상 작동 (자동 선택: {state['model']}, 대사 생성 확인)"
+                    else:
+                        text = f"✅ 정상 작동 ({state['model']}, 대사 생성 확인)"
+                    test_result.setText(text)
+                    test_result.setStyleSheet(green)
                     return
+                if "auth" in statuses:
+                    test_result.setText("❌ API 키가 유효하지 않습니다.")
+                elif "network" in statuses:
+                    test_result.setText("❌ 네트워크 오류 - 인터넷 연결을 확인하세요")
+                elif state["kind"] == "manual" and "gone" in statuses:
+                    test_result.setText(
+                        "❌ 선택한 모델은 서비스가 종료됐습니다. '자동'을 선택하세요."
+                    )
+                elif "quota" in statuses:
+                    test_result.setText("⚠️ 요청 한도 초과 (잠시 후 다시 시도)")
+                    test_result.setStyleSheet(orange)
+                    return
+                elif "denied" in statuses:
+                    test_result.setText("❌ API 키 권한이 없습니다.")
+                elif "empty" in statuses:
+                    test_result.setText(
+                        "❌ 모델이 빈 응답을 보냈습니다. 다른 모델을 선택하세요."
+                    )
                 else:
-                    test_result.setText(f"❌ 서버 오류: {e.code}")
-                test_result.setStyleSheet(
-                    "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #E57373;"
-                )
-            except urllib.error.URLError as e:
-                print(f"[API 테스트] URLError: {e.reason}")
-                test_result.setText("❌ 네트워크 오류 - 인터넷 연결을 확인하세요")
-                test_result.setStyleSheet(
-                    "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #E57373;"
-                )
-            except Exception as e:
-                error_msg = str(e)
-                error_type = type(e).__name__
-                print(f"[API 테스트] {error_type}: {error_msg}")
-                test_result.setText(f"❌ 오류: {error_type}")
-                test_result.setStyleSheet(
-                    "font-family: 'Pretendard', sans-serif; font-size: 14px; font-weight: 700; color: #E57373;"
-                )
+                    test_result.setText("❌ 사용할 수 있는 모델을 찾지 못했습니다.")
+                test_result.setStyleSheet(red)
+
+            poll = QTimer(dialog)
+
+            def check_done():
+                if not state["done"]:
+                    return
+                poll.stop()
+                try:
+                    test_btn.setEnabled(True)
+                    show_result()
+                except RuntimeError:
+                    pass  # 창이 이미 닫힘
+
+            poll.timeout.connect(check_done)
+            poll.start(150)
+            threading.Thread(target=worker, daemon=True).start()
+
+        # 자동 모드 테스트에서 확인된 모델 (저장 시 반영)
+        tested_auto_model = {"model": None}
 
         test_btn.clicked.connect(test_api)
 
@@ -14080,6 +14736,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(btn_layout)
 
         dialog.setLayout(layout)
+        make_dialog_scrollable(dialog)
 
         if dialog.exec_() == QDialog.Accepted:
             try:
@@ -14101,6 +14758,9 @@ class MainWindow(QMainWindow):
                 set_gemini_api_key(new_key)
                 set_ai_enabled(new_ai_enabled)
                 set_gemini_model(new_model)
+                if new_model == GEMINI_AUTO_MODEL and tested_auto_model["model"]:
+                    # 방금 테스트에서 실제 생성이 확인된 모델을 바로 사용
+                    commit_auto_model(tested_auto_model["model"])
                 self.save_characters()
 
                 # 버튼 스타일 업데이트
@@ -14634,14 +15294,7 @@ class MainWindow(QMainWindow):
         """)
 
         # 내보내기 경로 저장 변수 (설정 파일에서 읽기)
-        last_backup = ""
-        if os.path.exists(self.config_file):
-            try:
-                with open(self.config_file, "r", encoding="utf-8") as f:
-                    config_data = json.load(f)
-                    last_backup = config_data.get("last_backup_folder", "")
-            except:
-                pass
+        last_backup = getattr(self, "last_backup_folder", "")
         self._backup_export_path = last_backup
 
         def select_export_path():
@@ -14786,14 +15439,7 @@ class MainWindow(QMainWindow):
 
         def open_backup_folder():
             # 설정 파일에서 경로 읽기
-            backup_path = ""
-            if os.path.exists(self.config_file):
-                try:
-                    with open(self.config_file, "r", encoding="utf-8") as f:
-                        config_data = json.load(f)
-                        backup_path = config_data.get("last_backup_folder", "")
-                except:
-                    pass
+            backup_path = getattr(self, "last_backup_folder", "")
 
             if backup_path and os.path.exists(backup_path):
                 try:
@@ -14952,14 +15598,14 @@ class MainWindow(QMainWindow):
                 backup_count += 1
 
             # 마지막 백업 폴더 경로 저장
+            self.last_backup_folder = folder
             try:
                 config_data = {}
                 if os.path.exists(self.config_file):
                     with open(self.config_file, "r", encoding="utf-8") as f:
                         config_data = json.load(f)
                 config_data["last_backup_folder"] = folder
-                with open(self.config_file, "w", encoding="utf-8") as f:
-                    json.dump(config_data, f, ensure_ascii=False, indent=2)
+                self._write_config_atomic(config_data)
             except Exception as e:
                 print(f"백업 경로 저장 실패: {e}")
 
@@ -15109,8 +15755,8 @@ class MainWindow(QMainWindow):
             add_text("—", divider_style, 8, 8)
 
         # Version & Release
-        add_text("Version 1.3.0")
-        add_text("Release 2026.04.18", margin_bottom=0)
+        add_text(f"Version {__version__}")
+        add_text("Release 2026.11.16", margin_bottom=0)
 
         add_divider()
 
