@@ -26,7 +26,8 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    # Qt5 DLL을 UPX로 압축하면 플러그인 로드 실패/백신 오탐 위험 -> 비활성
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,

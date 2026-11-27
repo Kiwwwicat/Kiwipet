@@ -8,8 +8,13 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Config (contains user data)
+# Config (contains user data / API key)
 kiwipet_config.json
+kiwipet_config.json.*
+*.orig-backup
+.env
+.env.*
+*.log
 
 # Backups
 backups/
@@ -79,4 +84,5 @@ nul
 지난버전/
 릴리스/
 kiwipet_config.json*
-*.orig-backup
+PROJECT_OVERVIEW.md
+RENEWAL_PLAN.md
