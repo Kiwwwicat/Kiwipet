@@ -40,7 +40,7 @@ from PyQt5.QtGui import (
 )
 
 from kiwipet import __version__
-from kiwipet.paths import app_dir, entry_script
+from kiwipet.paths import app_dir, entry_script, safe_image_ext, safe_name_part
 from kiwipet.theme import KOREAN_FONT
 from kiwipet.icons import (
     PLACEHOLDER_SVG,
@@ -880,7 +880,7 @@ class MainWindow(QMainWindow):
 
                 import uuid
 
-                image_ext = backup_data.get("image_ext", ".png")
+                image_ext = safe_image_ext(backup_data.get("image_ext", ".png"))
                 unique_filename = f"img_{uuid.uuid4().hex[:8]}{image_ext}"
                 image_path = os.path.join(temp_dir, unique_filename)
 
@@ -890,7 +890,7 @@ class MainWindow(QMainWindow):
 
             # 2. image_file 필드로 찾기
             if not image_path:
-                image_file = backup_data.get("image_file", "")
+                image_file = os.path.basename(str(backup_data.get("image_file", "") or ""))
                 if image_file:
                     possible_path = os.path.join(json_folder, image_file)
                     if os.path.exists(possible_path):
@@ -964,7 +964,7 @@ class MainWindow(QMainWindow):
                 self.char_id_counter += 1
 
                 # 이미지 파일 찾기
-                image_file = char_backup.get("image_file", "")
+                image_file = os.path.basename(str(char_backup.get("image_file", "") or ""))
                 image_path = ""
 
                 if image_file:
@@ -4209,8 +4209,9 @@ class MainWindow(QMainWindow):
                     temp_dir = os.path.join(self.app_dir, "temp_images")
                     os.makedirs(temp_dir, exist_ok=True)
 
+                    image_ext = safe_image_ext(char_config["image_ext"])
                     image_path = os.path.join(
-                        temp_dir, f"char_{char_id}{char_config['image_ext']}"
+                        temp_dir, f"char_{safe_name_part(char_id)}{image_ext}"
                     )
 
                     # base64 디코딩하여 이미지 저장
@@ -4225,7 +4226,7 @@ class MainWindow(QMainWindow):
                         image_path,
                         os.path.getmtime(image_path),
                         char_config["image_data"],
-                        char_config["image_ext"],
+                        image_ext,
                     )
 
                     # 캐릭터 위젯 생성
@@ -5234,7 +5235,7 @@ class MainWindow(QMainWindow):
                     id_mapping[old_char_id] = new_char_id
 
                     # 이미지 파일 찾기
-                    image_file = char_backup.get("image_file", "")
+                    image_file = os.path.basename(str(char_backup.get("image_file", "") or ""))
                     image_path = ""
 
                     if image_file:

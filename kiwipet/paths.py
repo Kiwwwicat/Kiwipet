@@ -12,6 +12,7 @@ MainWindow가 kiwipet/ui/main_window.py로 옮겨간 뒤에도 config_file 등�
 
 import sys
 import os
+import re
 
 
 def _entry_file():
@@ -29,3 +30,21 @@ def app_dir():
 def entry_script():
     """개발 모드(비-frozen)에서 진입 스크립트(Kiwipet.py)의 절대 경로."""
     return _entry_file()
+
+
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+
+
+def safe_image_ext(ext):
+    """설정/백업 파일에서 읽은 확장자를 파일명에 쓰기 전에 검증한다.
+
+    허용 목록에 없는 값(경로 구분자가 섞인 값 포함)은 ".png"로 바꾼다.
+    """
+    ext = str(ext) if ext is not None else ""
+    return ext if ext.lower() in _IMAGE_EXTS else ".png"
+
+
+def safe_name_part(value):
+    """설정/백업 파일에서 읽은 값을 파일명 일부로 쓸 때 영숫자, _, - 만 남긴다."""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(value))[:64]
+    return cleaned or "_"
