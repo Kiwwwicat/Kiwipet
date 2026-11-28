@@ -544,7 +544,12 @@ def generate_dialogues_batch(
                 callback([], {}, [], True)  # 에러 플래그
 
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode("utf-8", "replace") if e.fp else ""
+            # 본문 읽기 실패(연결 끊김 등)가 핸들러 밖으로 새면 callback이 호출되지
+            # 않아 생성 큐/생성 중 표시가 영구히 멈춤
+            try:
+                error_body = e.read().decode("utf-8", "replace") if e.fp else ""
+            except Exception:
+                error_body = ""
             print(f"[AI] HTTP 오류 {e.code}: {e.reason}")
             print(f"[AI] 상세: {error_body[:200]}")
 

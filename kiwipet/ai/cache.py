@@ -256,21 +256,33 @@ def get_cached_dialogue(
             return None
 
         cache = _ai_dialogues_cache[char_id]
+        if not isinstance(cache, dict):
+            return None
+
+        # 설정/백업 파일에서 온 값이라 타입이 어긋날 수 있음 - 문자열 리스트만 사용
+        # (dict/숫자가 섞이면 random.choice/re.sub가 타이머 슬롯 안에서 예외를 내
+        #  PyQt5가 프로세스를 강제 종료함)
+        def _valid(values):
+            if not isinstance(values, list):
+                return []
+            return [d for d in values if isinstance(d, str)]
 
         if dialogue_type == "solo":
-            dialogues = cache.get("solo", [])
+            dialogues = _valid(cache.get("solo", []))
         elif dialogue_type == "fallback":
-            dialogues = cache.get("fallback", [])
+            dialogues = _valid(cache.get("fallback", []))
         else:  # interaction
             interaction_cache = cache.get("interaction", {})
+            if not isinstance(interaction_cache, dict):
+                interaction_cache = {}
             # 1. 먼저 char_id로 조회
-            dialogues = interaction_cache.get(other_char_id, [])
+            dialogues = _valid(interaction_cache.get(other_char_id, []))
             # 2. 없으면 캐릭터 이름으로 조회
             if not dialogues and other_char_name:
-                dialogues = interaction_cache.get(other_char_name, [])
+                dialogues = _valid(interaction_cache.get(other_char_name, []))
             # 3. 그래도 없으면 default로 조회
             if not dialogues:
-                dialogues = interaction_cache.get("default", [])
+                dialogues = _valid(interaction_cache.get("default", []))
 
         if dialogues:
             dialogue = random.choice(dialogues)

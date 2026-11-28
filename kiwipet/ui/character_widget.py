@@ -49,6 +49,12 @@ class CharacterWidget(QWidget):
         bubble_size=100,
     ):
         super().__init__()
+        # 설정/백업 파일에서 온 scale 방어: 비숫자/0/음수/초대형 값이면 위젯이 깨지거나
+        # 화면 전체를 덮는 투명 창이 되어 바탕화면 클릭을 가로챔 (UI 슬라이더 상한 1000)
+        if not isinstance(scale, (int, float)) or isinstance(scale, bool) or scale != scale:
+            scale = 100
+        elif not (10 <= scale <= 1000):
+            scale = int(min(1000, max(10, scale)))
         self.char_id = char_id
         self.image_path = image_path
         self.initial_facing = facing_direction

@@ -581,7 +581,9 @@ def list_generation_models(api_key, timeout=10):
     seen = set()
     filtered = []
     for item in items:
-        name = item.get("name", "") or ""
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "") or "")
         model_id = name[len("models/") :] if name.startswith("models/") else name
         if not model_id or model_id in seen:
             continue

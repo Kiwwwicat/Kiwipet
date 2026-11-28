@@ -139,6 +139,21 @@ _GEN_QUEUE_SPECS = {
 }
 
 
+def _str_list(values):
+    """설정/백업 파일에서 읽은 대사 목록 정규화: 리스트가 아니면 [], 문자열만 유지.
+    (dict/None/숫자가 캐시에 들어가면 대사 표시/AI 보기 창에서 슬롯 예외 -> 강제 종료)"""
+    if not isinstance(values, list):
+        return []
+    return [v for v in values if isinstance(v, str)]
+
+
+def _str_list_dict(value):
+    """{키: 대사 목록} 형태 정규화 (dict가 아니면 {})."""
+    if not isinstance(value, dict):
+        return {}
+    return {k: _str_list(v) for k, v in value.items()}
+
+
 class MainWindow(QMainWindow):
     """메인 윈도우"""
 
@@ -164,6 +179,13 @@ class MainWindow(QMainWindow):
 
         # 설정 파일 손상 감지 시 이번 실행 동안 모든 저장 차단 (원본 덮어쓰기 방지)
         self._config_load_failed = False
+
+        # 로드에 실패한 캐릭터 원본 엔트리 (다음 저장에서 조용히 지워지지 않도록 그대로 보존)
+        self._unloaded_char_entries = []
+
+        # char_id별 삭제 세대 번호. 삭제 후 같은 ID가 재사용돼도, 삭제 전에 보낸
+        # AI 요청의 지연 응답이 새 캐릭터 캐시에 들어가지 않게 비교용으로 쓴다
+        self._char_epochs = {}
 
         # 캐릭터당 최대 대사 개수 (0 = 제한 없음). 도달 시 자동 생성에서 제외
         self.max_ai_dialogues = 0
@@ -1049,8 +1071,10 @@ class MainWindow(QMainWindow):
                 char_widget.personality = char_backup.get("personality", "")
                 char_widget.background_story = char_backup.get("background_story", "")
                 char_widget.ai_auto_generate = char_backup.get("ai_auto_generate", True)
-                char_widget.nicknames = char_backup.get("nicknames", {})
-                char_widget.stories = char_backup.get("stories", {})
+                _nick = char_backup.get("nicknames", {})
+                _story = char_backup.get("stories", {})
+                char_widget.nicknames = _nick if isinstance(_nick, dict) else {}
+                char_widget.stories = _story if isinstance(_story, dict) else {}
 
                 if not is_active:
                     char_widget.hide()
@@ -1072,8 +1096,8 @@ class MainWindow(QMainWindow):
                     "background_story": char_backup.get("background_story", ""),
                     "sample_dialogues": char_backup.get("sample_dialogues", []),
                     "ai_auto_generate": char_backup.get("ai_auto_generate", True),
-                    "nicknames": char_backup.get("nicknames", {}),
-                    "stories": char_backup.get("stories", {}),
+                    "nicknames": char_widget.nicknames,
+                    "stories": char_widget.stories,
                 }
 
                 # 대사 데이터 (키 형식 통일)
@@ -1097,19 +1121,21 @@ class MainWindow(QMainWindow):
 
                 # AI 캐시 복원
                 # AI 캐시 복원 (interaction 키를 int로 변환)
-                if char_backup.get("ai_cache"):
+                if isinstance(char_backup.get("ai_cache"), dict) and char_backup["ai_cache"]:
                     raw_interaction = char_backup["ai_cache"].get("interaction", {})
+                    if not isinstance(raw_interaction, dict):
+                        raw_interaction = {}
                     converted_interaction = {}
                     for k, v in raw_interaction.items():
                         try:
-                            converted_interaction[int(k)] = v
+                            converted_interaction[int(k)] = _str_list(v)
                         except (ValueError, TypeError):
-                            converted_interaction[k] = v
+                            converted_interaction[k] = _str_list(v)
 
                     ai_cache_mod._ai_dialogues_cache[new_char_id] = {
-                        "solo": char_backup["ai_cache"].get("solo", []),
+                        "solo": _str_list(char_backup["ai_cache"].get("solo", [])),
                         "interaction": converted_interaction,
-                        "fallback": char_backup["ai_cache"].get("fallback", []),
+                        "fallback": _str_list(char_backup["ai_cache"].get("fallback", [])),
                         "generated_at": time.time(),
                     }
 
@@ -1231,6 +1257,10 @@ class MainWindow(QMainWindow):
         # nicknames와 stories를 이름에서 ID로 변환
         raw_nicknames = backup_data.get("nicknames", {})
         raw_stories = backup_data.get("stories", {})
+        if not isinstance(raw_nicknames, dict):
+            raw_nicknames = {}
+        if not isinstance(raw_stories, dict):
+            raw_stories = {}
 
         # 현재 앱의 캐릭터 이름->ID 매핑
         name_to_id = {}
@@ -1273,19 +1303,21 @@ class MainWindow(QMainWindow):
         self.character_data[new_char_id]["stories"] = new_stories
 
         # AI 캐시 복원 (interaction 키를 int로 변환)
-        if "ai_cache" in backup_data:
+        if isinstance(backup_data.get("ai_cache"), dict):
             raw_interaction = backup_data["ai_cache"].get("interaction", {})
+            if not isinstance(raw_interaction, dict):
+                raw_interaction = {}
             converted_interaction = {}
             for k, v in raw_interaction.items():
                 try:
-                    converted_interaction[int(k)] = v
+                    converted_interaction[int(k)] = _str_list(v)
                 except (ValueError, TypeError):
-                    converted_interaction[k] = v
+                    converted_interaction[k] = _str_list(v)
 
             ai_cache_mod._ai_dialogues_cache[new_char_id] = {
-                "solo": backup_data["ai_cache"].get("solo", []),
+                "solo": _str_list(backup_data["ai_cache"].get("solo", [])),
                 "interaction": converted_interaction,
-                "fallback": backup_data["ai_cache"].get("fallback", []),
+                "fallback": _str_list(backup_data["ai_cache"].get("fallback", [])),
                 "generated_at": time.time(),
             }
 
@@ -1427,6 +1459,9 @@ class MainWindow(QMainWindow):
         if not dialog.result:
             return
 
+        # 진행 중인 AI 요청의 지연 응답 무효화 (ID 재사용 대비)
+        self._char_epochs[char_id] = self._char_epochs.get(char_id, 0) + 1
+
         # 원본 이미지 파일은 삭제하지 않음 (사용자 파일 보존)
 
         # AI 대사 캐시 삭제
@@ -1485,6 +1520,10 @@ class MainWindow(QMainWindow):
         # 캐릭터 위젯 닫기
         for char in self.characters:
             if char.char_id == char_id:
+                # 긴 이벤트 상대가 닫힌 위젯을 계속 쫓지 않도록 이벤트 종료
+                partner = getattr(char, "event_partner", None)
+                if partner is not None and partner.event_partner is char:
+                    partner.end_long_event()
                 char.close()
                 self.characters.remove(char)
                 break
@@ -1766,6 +1805,11 @@ class MainWindow(QMainWindow):
         """캐릭터 이름 업데이트"""
         if char_id in self.character_data:
             self.character_data[char_id]["name"] = name
+            # 위젯 이름도 동기화 (AI 프롬프트/상호작용 대사 조회가 char.char_name을 씀)
+            for char in self.characters:
+                if char.char_id == char_id:
+                    char.char_name = name
+                    break
             # 저장
             self.save_characters()
 
@@ -1868,7 +1912,9 @@ class MainWindow(QMainWindow):
         if target_char:
             target_char.is_previewing_bubble = False
             target_char.hide_dialogue()
-            target_char.timer.start(30)
+            # 비활성(숨김) 캐릭터는 타이머를 다시 켜지 않음
+            if self.character_data.get(char_id, {}).get("is_active", True):
+                target_char.timer.start(30)
 
     def change_relationships(self, char_id):
         """관계 설정"""
@@ -2310,9 +2356,12 @@ class MainWindow(QMainWindow):
         guard:    append를 try/except로 감싼다(generate_now).
         has_more_key/has_more: 다음 처리 여부를 item에 실어 보낸다(cache/add).
         """
+        epoch = self._char_epochs.get(char_id, 0)
+
         def on_complete(solo, interaction, fallback, is_error=False):
             item = {
                 "char_id": char_id,
+                "epoch": epoch,
                 "mode": mode,
                 "solo": (solo if solo else []) if coalesce else solo,
                 "interaction": (interaction if interaction else {}) if coalesce else interaction,
@@ -2387,6 +2436,8 @@ class MainWindow(QMainWindow):
     def _start_generation_queue(self, mode, items, btn=None):
         """순차 대사 생성 큐 시작 (cache/generate_now/uncached/add 공통)."""
         spec = _GEN_QUEUE_SPECS[mode]
+        for item in items:
+            item.setdefault("epoch", self._char_epochs.get(item.get("char_id"), 0))
         setattr(self, spec["queue_attr"], items)
         setattr(self, spec["index_attr"], 0)
         if spec["uses_btn"]:
@@ -2420,7 +2471,9 @@ class MainWindow(QMainWindow):
                 has_more = False
 
             # 큐 등록 후 삭제된 캐릭터는 API 호출 없이 건너뛰고 다음으로 진행
-            if char_id not in self.character_data:
+            if char_id not in self.character_data or char_info.get(
+                "epoch", 0
+            ) != self._char_epochs.get(char_id, 0):
                 print(f"[AI] 캐릭터 {char_id} 삭제됨 - 큐에서 건너뜀")
                 skip_item = (
                     {spec["has_more_key"]: has_more}
@@ -2549,6 +2602,8 @@ class MainWindow(QMainWindow):
     def _next_char_id(self):
         """비어 있는 char_id를 찾거나 없으면 counter 값을 반환 (3벌 통합)."""
         used_ids = set(self.character_data.keys())
+        # 로드 실패로 보존 중인 캐릭터 ID도 사용 중으로 취급 (저장 시 엔트리 충돌 방지)
+        used_ids.update(e.get("char_id") for e in self._unloaded_char_entries)
         for i in range(self.char_id_counter):
             if i not in used_ids:
                 return i
@@ -2941,7 +2996,10 @@ class MainWindow(QMainWindow):
 
             # 삭제된 캐릭터의 완료 결과는 폐기 (캐시 부활/ID 재사용 시
             # 새 캐릭터로 대사가 전이되는 것 방지) - 큐 진행은 계속
-            if char_id is not None and char_id not in self.character_data:
+            if char_id is not None and (
+                char_id not in self.character_data
+                or item.get("epoch", 0) != self._char_epochs.get(char_id, 0)
+            ):
                 print(f"[AI] char_id={char_id} 삭제됨 - 완료 결과 폐기")
                 if mode == "single":
                     self._clear_ai_mode(mode)
@@ -3630,6 +3688,10 @@ class MainWindow(QMainWindow):
                 else:
                     print(f"[경고] 캐릭터 {char_id} 저장 누락 - 이전 저장본에도 없음")
 
+        # 로드에 실패했던 캐릭터 원본 엔트리는 그대로 다시 기록 (조용한 삭제 방지)
+        # (_next_char_id/char_id_counter가 이 ID들을 피하므로 새 캐릭터와 충돌하지 않음)
+        config["characters"].extend(self._unloaded_char_entries)
+
         try:
             # 원자적 저장: 임시 파일에 완전히 쓴 뒤 교체 (쓰기 중단 시 원본 보존)
             if not self._write_config_atomic(config):
@@ -3872,15 +3934,19 @@ class MainWindow(QMainWindow):
 
             if reply == QMessageBox.Yes:
                 try:
-                    # 현재 상태 먼저 백업
+                    import json as json_mod
+
+                    # 선택한 백업을 먼저 읽어 둔다: 아래 '현재 상태 백업'이 보관 개수
+                    # 정리로 선택한 (가장 오래된) 백업을 지우거나, 같은 초에 만들어져
+                    # 같은 파일명으로 덮어쓸 수 있음
+                    with open(backup_path, "r", encoding="utf-8") as f:
+                        restored = json_mod.load(f)
+
+                    # 현재 상태 백업
                     self.create_auto_backup()
 
                     # 백업 파일로 복원 (자동 백업엔 API 키가 없으므로 현재 키 재주입,
                     # 임시 파일 + 교체로 원자적 복원)
-                    import json as json_mod
-
-                    with open(backup_path, "r", encoding="utf-8") as f:
-                        restored = json_mod.load(f)
                     if not restored.get("gemini_api_key") and self.gemini_api_key:
                         restored["gemini_api_key"] = self.gemini_api_key
                     tmp_file = self.config_file + ".tmp"
@@ -3995,6 +4061,8 @@ class MainWindow(QMainWindow):
                 return
 
             self.char_id_counter = config.get("char_id_counter", 0)
+            if not isinstance(self.char_id_counter, int) or self.char_id_counter < 0:
+                self.char_id_counter = 0  # 아래 캐릭터 로드 후 실제 최대 ID로 보정
             print(f"[로드] char_id_counter: {self.char_id_counter}")
 
             # API 키 로드 (제어 문자 제거)
@@ -4081,23 +4149,25 @@ class MainWindow(QMainWindow):
                         converted_interaction = {}
                         for k, v in raw_interaction.items():
                             try:
-                                converted_interaction[int(k)] = v
+                                converted_interaction[int(k)] = _str_list(v)
                             except (ValueError, TypeError):
                                 # 'default' 같은 문자열 키는 그대로 유지
-                                converted_interaction[k] = v
+                                converted_interaction[k] = _str_list(v)
 
-                        solo_count = len(cache_data.get("solo", []))
+                        solo_list = _str_list(cache_data.get("solo", []))
+                        fallback_list = _str_list(cache_data.get("fallback", []))
+                        solo_count = len(solo_list)
                         interaction_count = sum(
                             len(v) for v in converted_interaction.values()
                         )
-                        fallback_count = len(cache_data.get("fallback", []))
+                        fallback_count = len(fallback_list)
 
                         ai_cache_mod._ai_dialogues_cache[char_id] = {
-                            "solo": cache_data.get("solo", []),
+                            "solo": solo_list,
                             "interaction": converted_interaction,
-                            "fallback": cache_data.get("fallback", []),
-                            "reference": cache_data.get(
-                                "reference", {}
+                            "fallback": fallback_list,
+                            "reference": _str_list_dict(
+                                cache_data.get("reference", {})
                             ),  # 참고용 수동 대사
                             "generated_at": time.time(),  # 로드 시간으로 설정
                         }
@@ -4113,6 +4183,11 @@ class MainWindow(QMainWindow):
 
             # 관계 정보 로드 (레거시 형식 마이그레이션 포함)
             relationships_list = config.get("relationships", {})
+            if not isinstance(relationships_list, dict):
+                # 섹션 타입이 깨졌다고 로드 전체를 중단하면(캐릭터 미로드) 다음 저장이
+                # 빈 캐릭터 목록으로 원본을 덮어씀 - 이 섹션만 무시
+                print("[로드] 관계 데이터 형식 오류 - 무시")
+                relationships_list = {}
             print(f"[로드] 관계 데이터 (JSON): {relationships_list}")
             for key_str, value in relationships_list.items():
                 try:
@@ -4194,60 +4269,55 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 print(f"[로드] 대사 로드 오류 (계속 진행): {e}")
 
-            characters_count = len(config.get("characters", []))
+            characters_list = config.get("characters", [])
+            if not isinstance(characters_list, list):
+                # 캐릭터 목록 자체가 깨짐 -> 손상 처리 (원본 보존 + 저장 차단)
+                print("[로드 오류] characters 형식 오류")
+                self._handle_corrupt_config()
+                return
+            characters_count = len(characters_list)
             print(f"[로드] 캐릭터 수: {characters_count}")
 
-            for char_config in config.get("characters", []):
+            for char_config in characters_list:
+                char_widget = None
+                card = None
+                registered = False
                 try:
                     char_id = char_config["char_id"]
+                    if not isinstance(char_id, int) or isinstance(char_id, bool):
+                        raise ValueError(f"잘못된 char_id: {char_id!r}")
+                    if char_id in self.character_data:
+                        # 같은 ID가 두 번 -> 두 번째를 띄우면 이미지 파일/데이터가 덮여
+                        # 첫 위젯이 관리 불가 유령이 됨. 원본 엔트리는 아래 except에서 보존
+                        raise ValueError(f"중복 char_id: {char_id}")
                     is_active = char_config.get("is_active", True)
-                    print(
-                        f"[로드] 캐릭터 {char_id}: {char_config.get('name', '이름없음')}, active: {is_active}"
-                    )
+                    # 구버전 설정에서 빠져 있을 수 있는 키는 기본값 사용
+                    # (예전엔 KeyError로 캐릭터를 건너뛰고 다음 저장에서 지워 버림)
+                    name = char_config.get("name") or f"캐릭터 {char_id + 1}"
+                    facing_direction = char_config.get("facing_direction", "front")
+                    scale = char_config.get("scale", 100)
+                    bubble_color = char_config.get("bubble_color", "#81C784")
+                    print(f"[로드] 캐릭터 {char_id}: {name}, active: {is_active}")
 
                     # 임시 이미지 파일 생성 - app_dir 내에 저장
                     temp_dir = os.path.join(self.app_dir, "temp_images")
                     os.makedirs(temp_dir, exist_ok=True)
 
-                    image_ext = safe_image_ext(char_config["image_ext"])
+                    image_ext = safe_image_ext(char_config.get("image_ext", ".png"))
                     image_path = os.path.join(
                         temp_dir, f"char_{safe_name_part(char_id)}{image_ext}"
                     )
 
                     # base64 디코딩하여 이미지 저장
                     image_data = base64.b64decode(char_config["image_data"])
-                    with open(image_path, "wb") as f:
-                        f.write(image_data)
 
-                    # 방금 디코딩에 쓴 base64 문자열을 그대로 캐시에 채워둠
-                    # (재인코딩 없이도 save_characters()가 바로 재사용 가능 -
-                    # b64encode(b64decode(s)) == s 이므로 값 동일성 보장)
-                    self._image_b64_cache[char_id] = (
-                        image_path,
-                        os.path.getmtime(image_path),
-                        char_config["image_data"],
-                        image_ext,
-                    )
-
-                    # 캐릭터 위젯 생성
-                    char_widget = CharacterWidget(
-                        image_path,
-                        char_id,
-                        char_config["facing_direction"],
-                        char_config["scale"],
-                        char_config["bubble_color"],
-                        char_config.get("bubble_size", 100),
-                    )
-                    self.characters.append(char_widget)
-
-                    # 비활성화 상태면 숨기기
-                    if not is_active:
-                        char_widget.hide()
-                        char_widget.timer.stop()
-
-                    # 캐릭터 데이터 저장 (nicknames, stories 키를 int로 변환)
+                    # 캐릭터 데이터 준비 (nicknames, stories 키를 int로 변환)
                     raw_nicknames = char_config.get("nicknames", {})
                     raw_stories = char_config.get("stories", {})
+                    if not isinstance(raw_nicknames, dict):
+                        raw_nicknames = {}
+                    if not isinstance(raw_stories, dict):
+                        raw_stories = {}
 
                     # 키를 int로 변환 (실패하면 무시)
                     nicknames = {}
@@ -4267,12 +4337,39 @@ class MainWindow(QMainWindow):
                     catchphrase = char_config.get("catchphrase", "")
                     bubble_size = char_config.get("bubble_size", 100)
 
+                    with open(image_path, "wb") as f:
+                        f.write(image_data)
+
+                    # 캐릭터 위젯 생성
+                    char_widget = CharacterWidget(
+                        image_path,
+                        char_id,
+                        facing_direction,
+                        scale,
+                        bubble_color,
+                        bubble_size,
+                    )
+
+                    # 비활성화 상태면 숨기기
+                    if not is_active:
+                        char_widget.hide()
+                        char_widget.timer.stop()
+
+                    # 카드 생성 (is_active, catchphrase 전달)
+                    card = CharacterCard(char_id, image_path, name, is_active, catchphrase)
+                    self._wire_card_signals(card)
+
+                    # 크기 표시 업데이트
+                    card.update_scale_display(scale)
+
+                    # 모든 준비가 끝난 뒤에 등록 (중간 실패 시 유령 위젯/데이터 방지)
+                    self.characters.append(char_widget)
                     self.character_data[char_id] = {
-                        "name": char_config["name"],
-                        "scale": char_config["scale"],
-                        "bubble_color": char_config["bubble_color"],
+                        "name": name,
+                        "scale": scale,
+                        "bubble_color": bubble_color,
                         "bubble_size": bubble_size,
-                        "facing_direction": char_config["facing_direction"],
+                        "facing_direction": facing_direction,
                         "image_path": image_path,
                         "is_active": is_active,
                         "personality": char_config.get("personality", ""),
@@ -4285,16 +4382,17 @@ class MainWindow(QMainWindow):
                             "ai_auto_generate", True
                         ),  # AI 자동생성 여부
                     }
+                    registered = True
 
-                    # 카드 생성 (is_active, catchphrase 전달)
-                    card = CharacterCard(
-                        char_id, image_path, char_config["name"], is_active, catchphrase
+                    # 방금 디코딩에 쓴 base64 문자열을 그대로 캐시에 채워둠
+                    # (재인코딩 없이도 save_characters()가 바로 재사용 가능 -
+                    # b64encode(b64decode(s)) == s 이므로 값 동일성 보장)
+                    self._image_b64_cache[char_id] = (
+                        image_path,
+                        os.path.getmtime(image_path),
+                        char_config["image_data"],
+                        image_ext,
                     )
-                    self._wire_card_signals(card)
-
-                    # 크기 표시 업데이트
-                    scale = char_config.get("scale", 100)
-                    card.update_scale_display(scale)
 
                     self.scroll_layout.insertWidget(
                         self.scroll_layout.count() - 1, card
@@ -4304,6 +4402,25 @@ class MainWindow(QMainWindow):
                     import traceback
 
                     print(traceback.format_exc())
+                    if not registered:
+                        if char_widget is not None:
+                            char_widget.timer.stop()
+                            char_widget.close()
+                        if card is not None:
+                            card.deleteLater()
+                        # 원본 엔트리는 다음 저장에서 그대로 다시 기록 (조용한 삭제 방지)
+                        if isinstance(char_config, dict):
+                            self._unloaded_char_entries.append(char_config)
+
+            # char_id_counter 보정: 구버전 설정(키 없음)/손상 값이면 기존 ID와 충돌
+            all_ids = list(self.character_data.keys()) + [
+                e.get("char_id")
+                for e in self._unloaded_char_entries
+                if isinstance(e.get("char_id"), int)
+                and not isinstance(e.get("char_id"), bool)
+            ]
+            if all_ids and self.char_id_counter <= max(all_ids):
+                self.char_id_counter = max(all_ids) + 1
 
             # 관계 정보를 캐릭터에 전달
             self.update_character_relationships()
@@ -4316,6 +4433,8 @@ class MainWindow(QMainWindow):
 
             # 모니터 설정 로드 및 적용
             saved_monitor = config.get("selected_monitor", 0)
+            if not isinstance(saved_monitor, int) or saved_monitor < -1:
+                saved_monitor = 0
             self._selected_monitor = saved_monitor
             self._apply_monitor_to_characters(saved_monitor)
 
@@ -4329,6 +4448,10 @@ class MainWindow(QMainWindow):
 
             print(f"[로드 오류] {e}")
             print(traceback.format_exc())
+            # 예상 못 한 예외로 로드가 중간에 끊기면 캐릭터 일부만 메모리에 있음 ->
+            # 이 상태로 저장하면 원본이 덮어써지므로 손상과 같이 처리(원본 보존 + 저장 차단)
+            if not self._config_load_failed:
+                self._handle_corrupt_config()
 
     def update_api_button_style(self):
         """API 버튼 스타일 업데이트 (활성화 상태 반영)"""
@@ -5044,7 +5167,7 @@ class MainWindow(QMainWindow):
                 char_name = char_data.get("name", f"캐릭터_{char_id}")
 
                 # 파일명용 안전한 이름 (char_id 포함으로 중복 방지)
-                safe_name = re.sub(r'[<>:"/\\|?*]', "", char_name).strip()
+                safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", str(char_name)).strip()[:50].strip()
                 if not safe_name:
                     safe_name = f"캐릭터_{char_id}"
                 unique_name = f"{char_id}_{safe_name}"
@@ -5097,7 +5220,7 @@ class MainWindow(QMainWindow):
             character_order = []
             for char_id, char_data in self.character_data.items():
                 char_name = char_data.get("name", f"캐릭터_{char_id}")
-                safe_name = re.sub(r'[<>:"/\\|?*]', "", char_name).strip()
+                safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", str(char_name)).strip()[:50].strip()
                 if not safe_name:
                     safe_name = f"캐릭터_{char_id}"
                 unique_name = f"{char_id}_{safe_name}"
@@ -5214,6 +5337,7 @@ class MainWindow(QMainWindow):
 
             # 백업 파일의 old_id -> new_id 매핑
             id_mapping = {}
+            imported_new_ids = set()  # 이번에 새로 만든 캐릭터 ID (중복 old_id 포함)
 
             # 각 캐릭터 추가
             loaded_count = 0
@@ -5233,6 +5357,7 @@ class MainWindow(QMainWindow):
 
                     # ID 매핑 저장
                     id_mapping[old_char_id] = new_char_id
+                    imported_new_ids.add(new_char_id)
 
                     # 이미지 파일 찾기
                     image_file = os.path.basename(str(char_backup.get("image_file", "") or ""))
@@ -5363,8 +5488,10 @@ class MainWindow(QMainWindow):
 
                     # nicknames와 stories는 나중에 모든 캐릭터 로드 후 매핑
                     # 일단 이름 기반으로 저장해둠
-                    char_widget._pending_nicknames = char_backup.get("nicknames", {})
-                    char_widget._pending_stories = char_backup.get("stories", {})
+                    _nick = char_backup.get("nicknames", {})
+                    _story = char_backup.get("stories", {})
+                    char_widget._pending_nicknames = _nick if isinstance(_nick, dict) else {}
+                    char_widget._pending_stories = _story if isinstance(_story, dict) else {}
                     char_widget.nicknames = {}
                     char_widget.stories = {}
                     char_widget.sample_dialogues = char_backup.get(
@@ -5372,21 +5499,25 @@ class MainWindow(QMainWindow):
                     )
 
                     # AI 캐시 복원 (새 ID로, interaction 키를 int로 변환)
-                    if char_backup.get("ai_cache"):
+                    # (외부 백업 값 - dict가 아니면 위젯/데이터만 만들어진 채 예외가 나
+                    #  카드 없는 유령 캐릭터가 생기므로 타입 확인)
+                    if isinstance(char_backup.get("ai_cache"), dict) and char_backup["ai_cache"]:
                         raw_interaction = char_backup["ai_cache"].get("interaction", {})
+                        if not isinstance(raw_interaction, dict):
+                            raw_interaction = {}
                         converted_interaction = {}
                         for k, v in raw_interaction.items():
                             try:
-                                converted_interaction[int(k)] = v
+                                converted_interaction[int(k)] = _str_list(v)
                             except (ValueError, TypeError):
-                                converted_interaction[k] = v
+                                converted_interaction[k] = _str_list(v)
 
                         ai_cache_mod._ai_dialogues_cache[new_char_id] = {
-                            "solo": char_backup["ai_cache"].get("solo", []),
+                            "solo": _str_list(char_backup["ai_cache"].get("solo", [])),
                             "interaction": converted_interaction,
-                            "fallback": char_backup["ai_cache"].get("fallback", []),
-                            "reference": char_backup["ai_cache"].get(
-                                "reference", {}
+                            "fallback": _str_list(char_backup["ai_cache"].get("fallback", [])),
+                            "reference": _str_list_dict(
+                                char_backup["ai_cache"].get("reference", {})
                             ),  # 참고용 수동 대사
                             "generated_at": time.time(),
                         }
@@ -5509,8 +5640,10 @@ class MainWindow(QMainWindow):
                     delattr(char, "_pending_stories")
 
             # AI 캐시의 interaction 키를 old_id → new_id로 변환
+            # (이번에 가져온 캐릭터만 - 기존 캐릭터 캐시의 키는 이미 현재 ID라
+            #  여기서 매핑하면 백업의 old_id와 겹치는 키가 엉뚱한 캐릭터로 바뀜)
             for char_id in list(ai_cache_mod._ai_dialogues_cache.keys()):
-                if char_id in ai_cache_mod._ai_dialogues_cache:
+                if char_id in imported_new_ids:
                     cache = ai_cache_mod._ai_dialogues_cache[char_id]
                     if "interaction" in cache and isinstance(
                         cache["interaction"], dict
@@ -7145,7 +7278,7 @@ class MainWindow(QMainWindow):
                 char_name = data.get("name", f"캐릭터_{char_id}")
 
                 # 폴더명 생성 (특수문자 제거)
-                safe_name = re.sub(r'[<>:"/\\|?*]', "", char_name).strip()
+                safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", str(char_name)).strip()[:50].strip()
                 if not safe_name:
                     safe_name = f"캐릭터_{char_id}"
 
@@ -7403,7 +7536,7 @@ class MainWindow(QMainWindow):
 
         # Version & Release
         add_text(f"Version {__version__}")
-        add_text("Release 2026.11.28", margin_bottom=0)
+        add_text("Release 2026.11.29", margin_bottom=0)
 
         add_divider()
 
