@@ -1,8 +1,9 @@
 """캐릭터 상호작용 감정/이벤트 테이블 (character_widget.py에서 분리한 모듈 상수).
 
 short_interaction()과 start_long_event()가 매 호출마다 새로 만들던 리터럴 dict를
-모듈 로드 시 한 번만 생성하도록 상수화한 것. 값은 원본과 완전히 동일하며,
-호출부에서는 읽기 전용(.get()/인덱싱/`in` 체크)으로만 사용되어 뮤테이션 위험이 없다.
+모듈 로드 시 한 번만 생성하도록 상수화한 것. 호출부에서는 읽기 전용
+(.get()/인덱싱/`in` 체크)으로만 사용되어 뮤테이션 위험이 없다.
+EVENT_MOTIONS/MOTION_MAX_DURATION은 이벤트 이름을 실제 동작에 잇는 표.
 """
 
 # short_interaction()에서 사용 - 감정별 이모티콘 정의 (11가지 감정 x 12개)
@@ -489,4 +490,83 @@ ASYMMETRIC_EVENTS = {
     ("무관심", "증오"): ("apathetic", 60),
     ("무관심", "경쟁심"): ("uninterested_rival", 60),
     ("무관심", "장난"): ("ignoring_prank", 60),
+    # 이벤트가 없어 기본 이벤트로 처리되던 14조합 (2026-12 추가)
+    ("동경", "장난"): ("teased_fan", 120),
+    ("동경", "짜증"): ("annoyed_idol", 120),
+    ("동경", "증오"): ("hated_fan", 120),
+    ("동경", "어색"): ("shy_fan", 90),
+    ("신뢰", "장난"): ("trusted_prankster", 150),
+    ("신뢰", "질투"): ("trusted_but_jealous", 120),
+    ("신뢰", "증오"): ("betrayed_trust", 120),
+    ("장난", "경쟁심"): ("playful_challenge", 150),
+    ("장난", "질투"): ("jealous_of_fun", 120),
+    ("짜증", "질투"): ("irritated_envy", 120),
+    ("짜증", "증오"): ("sour_hostility", 150),
+    ("짜증", "어색"): ("awkward_irritation", 90),
+    ("질투", "어색"): ("awkward_envy", 90),
+    ("증오", "어색"): ("uneasy_hostility", 90),
+}
+
+# start_long_event()에서 사용 - 이벤트 이름 -> 실제 동작(update_long_event의 분기 이름)
+# 값의 형태:
+#   "동작"                 : 두 캐릭터가 같은 동작
+#   {"감정": "동작", ...}   : 각자 자기 감정에 맞는 동작 (없는 감정은 이벤트 이름 그대로)
+#   [위 둘 중 하나, ...]    : 이벤트를 시작할 때 하나를 무작위로 고름 (둘이 같은 것을 씀)
+# 여기에 없는 이벤트는 이벤트 이름과 같은 분기를 그대로 쓴다.
+EVENT_MOTIONS = {
+    # 같은 감정끼리 - 기존 동작에 변형 추가
+    "love_dance": ["love_dance", "hug"],
+    "friend_dance": ["friend_dance", "high_five", "chat"],
+    "compete_battle": ["compete_battle", "compete", "race"],
+    # 같은 감정끼리 - 전용 동작이 없던 8개
+    "mutual_respect": ["polite", "cheer"],
+    "partner_bond": ["high_five", "training"],
+    "play_together": ["jump_together", "dance"],
+    "rival_battle": "stare",
+    "enemy_fight": "battle",
+    "mutual_annoy": "argue",
+    "awkward_meet": "awkward",
+    "ignore_each": "ignore",
+    # 서로 다른 감정 - 전용 동작이 없던 15개
+    "unrequited_love": {"사랑": "heart", "증오": "cold"},
+    "rejecting_love": {"사랑": "heart", "증오": "cold"},
+    "shy_love": {"사랑": "blush", "어색": "nervous"},
+    "friend_crush": {"사랑": "heart", "우정": "chat"},
+    "friend_zone": {"사랑": "heart", "우정": "chat"},
+    "trying_to_befriend": {"우정": "wave", "무관심": "ignore"},
+    "annoying_friend": {"우정": "chat", "짜증": "argue"},
+    "envied_idol": {"동경": "cheer", "질투": "glare"},
+    "envious_admirer": {"동경": "cheer", "질투": "glare"},
+    "teasing": {"장난": "taunt", "짜증": "argue"},
+    "bullying": {"장난": "taunt", "증오": "spite"},
+    "awkward_prank": {"장난": "showoff", "어색": "nervous"},
+    "ignored_prank": {"장난": "showoff", "무관심": "ignore"},
+    "ignored_enemy": {"증오": "glare", "무관심": "cold"},
+    "mutual_awkward": {"어색": "observe", "무관심": "ignore"},
+    # 새로 추가한 14조합
+    "teased_fan": {"동경": "curious", "장난": "taunt"},
+    "annoyed_idol": {"동경": "cheer", "짜증": "cold"},
+    "hated_fan": {"동경": "observe", "증오": "glare"},
+    "shy_fan": {"동경": "polite", "어색": "nervous"},
+    "trusted_prankster": "fist_bump",
+    "trusted_but_jealous": {"신뢰": "wave", "질투": "stare"},
+    "betrayed_trust": {"신뢰": "curious", "증오": "spite"},
+    "playful_challenge": "race",
+    "jealous_of_fun": {"장난": "showoff", "질투": "glare"},
+    "irritated_envy": {"짜증": "argue", "질투": "stare"},
+    "sour_hostility": "tension",
+    "awkward_irritation": {"짜증": "cold", "어색": "nervous"},
+    "awkward_envy": {"질투": "observe", "어색": "awkward"},
+    "uneasy_hostility": {"증오": "glare", "어색": "nervous"},
+}
+
+# 동작이 일찍 끝나 뒤에 가만히 서 있게 되는 동작의 최대 길이(프레임).
+# 두 캐릭터의 동작이 모두 여기 있을 때만 이벤트 길이를 줄인다.
+MOTION_MAX_DURATION = {
+    "high_five": 100,
+    "fist_bump": 100,
+    "polite": 110,
+    "awkward": 90,
+    "wave": 90,
+    "ignore": 90,
 }

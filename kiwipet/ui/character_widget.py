@@ -33,6 +33,8 @@ from kiwipet.ui.interaction_data import (
     FEELING_SEQUENCES,
     SAME_FEELING_EVENTS,
     ASYMMETRIC_EVENTS,
+    EVENT_MOTIONS,
+    MOTION_MAX_DURATION,
 )
 
 
@@ -906,10 +908,11 @@ class CharacterWidget(QWidget):
             partner = self.event_partner
 
             # 애정 관련 이벤트는 더 가깝게 허용
-            if self.event_type in ["hug", "heart", "blush"]:
+            motion = self.event_data.get("motion") or self.event_type
+            if motion in ["hug", "heart", "blush"]:
                 min_distance = self.size * 0.35  # 포옹/하트는 아주 가깝게
             elif (
-                self.event_type == "dance"
+                motion == "dance"
                 and self.event_data.get("relationship") == "연인"
             ):
                 min_distance = self.size * 0.45  # 연인 춤도 가깝게
@@ -1251,12 +1254,17 @@ class CharacterWidget(QWidget):
         if feeling_pair in same_feeling_events:
             event_type, duration, emojis = same_feeling_events[feeling_pair]
             is_asymmetric = False
-        elif feeling_pair in asymmetric_events:
-            event_type, duration = asymmetric_events[feeling_pair]
-            emojis = feeling_sequences.get(my_feeling, ["😐"])
-            is_asymmetric = True
-        elif reverse_pair in asymmetric_events:
-            event_type, duration = asymmetric_events[reverse_pair]
+        elif feeling_pair in asymmetric_events or reverse_pair in asymmetric_events:
+            # 두 방향 모두 정의된 조합은 매번 둘 중 하나를 무작위로 고른다.
+            # (전에는 먼저 추가한 캐릭터의 감정 쪽 이벤트만 나와, 같은 감정 조합인데도
+            #  캐릭터를 추가한 순서에 따라 한쪽 이벤트는 영영 안 나왔다)
+            event_type, duration = random.choice(
+                [
+                    asymmetric_events[pair]
+                    for pair in (feeling_pair, reverse_pair)
+                    if pair in asymmetric_events
+                ]
+            )
             emojis = feeling_sequences.get(my_feeling, ["😐"])
             is_asymmetric = True
         else:
@@ -1266,8 +1274,27 @@ class CharacterWidget(QWidget):
             emojis = feeling_sequences.get(my_feeling, ["😐"])
             is_asymmetric = True
 
+        # 이벤트 이름 -> 각자의 실제 동작 (interaction_data.EVENT_MOTIONS 참고)
+        motion_spec = EVENT_MOTIONS.get(event_type)
+        if isinstance(motion_spec, list):
+            motion_spec = random.choice(motion_spec)
+
+        def motion_for(feeling):
+            if isinstance(motion_spec, dict):
+                return motion_spec.get(feeling, event_type)
+            return motion_spec or event_type
+
+        my_motion = motion_for(my_feeling)
+        other_motion = motion_for(their_feeling)
+        # 둘 다 일찍 끝나는 동작이면 가만히 서 있는 시간이 길어지지 않게 줄임
+        if my_motion in MOTION_MAX_DURATION and other_motion in MOTION_MAX_DURATION:
+            duration = min(
+                duration,
+                max(MOTION_MAX_DURATION[my_motion], MOTION_MAX_DURATION[other_motion]),
+            )
+
         print(
-            f"[긴 이벤트] {event_type} 시작 ({self.char_id}:{my_feeling} ↔ {other_char.char_id}:{their_feeling})"
+            f"[긴 이벤트] {event_type} 시작 ({self.char_id}:{my_feeling}/{my_motion} ↔ {other_char.char_id}:{their_feeling}/{other_motion})"
         )
 
         # 각 캐릭터의 이모티콘 시퀀스 설정
@@ -1291,6 +1318,7 @@ class CharacterWidget(QWidget):
             "my_feeling": my_feeling,
             "their_feeling": their_feeling,
             "is_asymmetric": is_asymmetric,
+            "motion": my_motion,
         }
 
         other_char.in_event = True
@@ -1303,6 +1331,7 @@ class CharacterWidget(QWidget):
             "my_feeling": their_feeling,
             "their_feeling": my_feeling,
             "is_asymmetric": is_asymmetric,
+            "motion": other_motion,
         }
 
         # 쿨다운 설정 (이벤트 끝나고 적용)
@@ -1335,7 +1364,8 @@ class CharacterWidget(QWidget):
         self.event_frame += 1
         partner = self.event_partner
         emojis = self.event_data.get("emojis", ["✨"])
-        event_type = self.event_type
+        # 실제 동작 이름 (start_long_event가 정함. 없으면 이벤트 이름 그대로)
+        event_type = self.event_data.get("motion") or self.event_type
         duration = self.event_duration
 
         # 이모티콘 업데이트 헬퍼
@@ -1599,13 +1629,19 @@ class CharacterWidget(QWidget):
             if partner:
                 # 같은 방향으로 달리기!
                 if "race_direction" not in self.event_data:
-                    self.event_data["race_direction"] = random.choice([-1, 1])
+                    # 파트너가 이미 방향을 정했으면 같은 쪽으로 달림
+                    partner_data = partner.event_data if partner.in_event else {}
+                    self.event_data["race_direction"] = partner_data.get(
+                        "race_direction", random.choice([-1, 1])
+                    )
 
                 direction = self.event_data["race_direction"]
 
                 if self.event_frame < duration - 40:
                     # 달리기
                     self.velocity_x = 2.5 * direction
+                    # 달리는 방향을 바라봄 (안 하면 한쪽이 뒷걸음질로 달림)
+                    self.facing_right = direction > 0
 
                     # 달리면서 점프
                     if self.event_frame % 25 == 0 and self.on_ground:
