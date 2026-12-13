@@ -38,7 +38,7 @@ _ai_enabled = False
 GEMINI_MODELS = [
     (
         GEMINI_AUTO_MODEL,
-        "자동 (권장, 지금 쓸 수 있는 최신 경량 모델을 직접 확인해 사용)",
+        "자동 (권장, 지금 쓸 수 있는 최신 모델을 직접 확인해 사용)",
     ),
     ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite (최신 경량 모델, 빠름)"),
     (
@@ -593,6 +593,10 @@ def list_generation_models(api_key, timeout=10):
         if "generateContent" not in methods:
             continue
         if any(bad in model_id for bad in _MODEL_LIST_EXCLUDE):
+            continue
+        # 자동 모드와 같은 기준 적용: 이미지(nano-banana)/받아쓰기(transcribe) 등
+        # 대사 생성용이 아닌 모델과 이름 형식이 다른 모델은 목록에서 제외
+        if _model_rank_key(model_id) is None:
             continue
         # 종료된 모델이 목록에 남아있는 경우 제외 (models.list 노출 != 실제 서비스)
         if model_id in KNOWN_DEAD_MODELS:

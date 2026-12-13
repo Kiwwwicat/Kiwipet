@@ -187,8 +187,8 @@ class MainWindow(QMainWindow):
         # AI 요청의 지연 응답이 새 캐릭터 캐시에 들어가지 않게 비교용으로 쓴다
         self._char_epochs = {}
 
-        # 캐릭터당 최대 대사 개수 (0 = 제한 없음). 도달 시 자동 생성에서 제외
-        self.max_ai_dialogues = 0
+        # 캐릭터당 최대 대사 개수 (0 = 제한 없음, 기본 500). 도달 시 자동 생성에서 제외
+        self.max_ai_dialogues = 500
 
         # AI 대사 생성 완료 큐 (스레드 안전)
         self._ai_complete_queue = []
@@ -4113,10 +4113,11 @@ class MainWindow(QMainWindow):
             self.ai_enabled = config.get("ai_enabled", False)
             print(f"[로드] AI 활성화: {self.ai_enabled}")
 
-            # 캐릭터당 최대 대사 개수 로드 (외부 파일 값 - 비정상이면 0으로)
-            loaded_max = config.get("max_ai_dialogues", 0)
+            # 캐릭터당 최대 대사 개수 로드 (값이 없거나 비정상이면 기본 500.
+            # 이미 저장된 값은 0(제한 없음) 포함 그대로 둠)
+            loaded_max = config.get("max_ai_dialogues", 500)
             if not isinstance(loaded_max, int) or loaded_max < 0:
-                loaded_max = 0
+                loaded_max = 500
             self.max_ai_dialogues = loaded_max
             print(f"[로드] 최대 대사 개수: {self.max_ai_dialogues or '제한 없음'}")
 
@@ -6222,7 +6223,6 @@ class MainWindow(QMainWindow):
                 font-size: 12px;
                 font-weight: 700;
                 min-height: 20px;
-                min-width: 0px;
             }
             QPushButton:hover {
                 background-color: #C5E0CE;
@@ -6233,6 +6233,22 @@ class MainWindow(QMainWindow):
                 border: 1px solid #DDD;
             }
         """)
+        # 버튼 스타일에 있던 min-width: 0px 을 없애 글자가 잘리지 않게 하고(버튼이
+        # 제 너비를 지킴), 대신 콤보가 줄어들 수 있게 한다
+        # (콤보의 긴 항목이 버튼을 밀어내던 문제)
+        model_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        model_combo.setMinimumContentsLength(10)
+        # 닫힌 콤보에서 자동 항목의 기본 문구는 잘리지 않게 최소 너비 확보
+        # ("- 현재: 모델명"이 붙은 부분은 펼친 목록에서 확인)
+        model_combo.ensurePolished()
+        model_combo.setMinimumWidth(
+            model_combo.fontMetrics().horizontalAdvance(
+                dict(GEMINI_MODELS)[GEMINI_AUTO_MODEL]
+            )
+            + 62  # 좌우 padding 24 + 화살표 30 + 테두리 2 + 여유
+        )
 
         model_row = QHBoxLayout()
         model_row.addWidget(model_combo, 1)
@@ -7536,7 +7552,7 @@ class MainWindow(QMainWindow):
 
         # Version & Release
         add_text(f"Version {__version__}")
-        add_text("Release 2026.11.29", margin_bottom=0)
+        add_text("Release 2026.12.13", margin_bottom=0)
 
         add_divider()
 
