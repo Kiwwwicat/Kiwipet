@@ -4087,9 +4087,9 @@ class MainWindow(QMainWindow):
                     f"[로드] 종료/미지원 모델 감지 '{loaded_model}' -> 자동 모드로 전환"
                 )
                 loaded_model = GEMINI_AUTO_MODEL
-            # 자동 모드가 없던 이전 버전(1.4.0 이하)에서 만든 설정은 한 번 자동 모드로 올림
+            # 자동 모드가 없던 이전 버전(1.3.1 이하)에서 만든 설정은 한 번 자동 모드로 올림
             # -> 옛 기본값에 머물지 않고 최신 모델을 쓰게 됨.
-            #    1.5.0에서 저장한 뒤에는 이 키가 생기므로 사용자가 고른 모델을 그대로 둠
+            #    자동 모드가 있는 버전에서 저장한 뒤에는 이 키가 생기므로 사용자가 고른 모델을 그대로 둠
             elif "gemini_auto_model" not in config and loaded_model != GEMINI_AUTO_MODEL:
                 print(f"[로드] 이전 버전 설정 '{loaded_model}' -> 자동 모드로 전환")
                 loaded_model = GEMINI_AUTO_MODEL
