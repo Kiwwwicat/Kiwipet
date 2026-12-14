@@ -1016,6 +1016,9 @@ class CharacterWidget(QWidget):
         if self.was_clicked and self.drag_start_pos:
             delta = event.globalPos() - self.drag_start_pos
             if delta.manhattanLength() > 5:  # 5픽셀 이상 이동하면 드래그로 간주
+                if not self.dragging:
+                    # 집어 들면 진행 중인 긴 이벤트를 양쪽 모두 끝낸다
+                    self.cancel_long_event()
                 self.dragging = True
                 new_pos = self.drag_start_widget_pos + delta
                 self.move(new_pos)
@@ -1648,12 +1651,15 @@ class CharacterWidget(QWidget):
                         self.velocity_y = self.jump_power * 0.4
                         self.on_ground = False
 
-                    # 벽에 닿으면 방향 전환
-                    if (
-                        self.x() <= 10
-                        or self.x() >= self.screen_width - self.width() - 10
+                    # 벽에 닿으면 방향 전환 (실제 이동 경계 기준, 벽 쪽으로 달릴 때만)
+                    left_bound, right_bound = self.get_current_x_bounds()
+                    if (direction < 0 and self.x() <= left_bound + 10) or (
+                        direction > 0 and self.x() >= right_bound - 10
                     ):
                         self.event_data["race_direction"] = -direction
+                        # 상대도 같은 쪽으로 돌려 둘이 갈라지지 않게 한다
+                        if partner.in_event and partner.event_partner is self:
+                            partner.event_data["race_direction"] = -direction
                 else:
                     # 마무리 - 멈추기
                     self.velocity_x *= 0.8
@@ -2266,6 +2272,20 @@ class CharacterWidget(QWidget):
         # 랜덤 방향으로 이동 재개
         self.velocity_x = random.choice([-2, -1.5, 1.5, 2])
         self.facing_right = self.velocity_x > 0
+
+    def cancel_long_event(self):
+        """진행 중인 긴 이벤트를 상대와 함께 끝낸다.
+        (숨김, 닫힘, 드래그처럼 한쪽이 이벤트를 이어 갈 수 없게 될 때 사용)"""
+        partner = self.event_partner
+        if partner is not None and partner.event_partner is self:
+            partner.end_long_event()
+        self.end_long_event()
+
+    def hideEvent(self, event):
+        # 비활성화, 이미지 교체, 삭제 등으로 사라질 때 이벤트가 남지 않게 한다
+        if not event.spontaneous():
+            self.cancel_long_event()
+        super().hideEvent(event)
 
     def closeEvent(self, event):
         self.timer.stop()

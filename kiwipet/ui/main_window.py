@@ -1875,6 +1875,7 @@ class MainWindow(QMainWindow):
 
         # 캐릭터를 멈추고 말풍선 표시
         if target_char:
+            target_char.cancel_long_event()  # 멈춘 동안 상대만 이벤트를 이어 가지 않게
             target_char.timer.stop()  # 움직임 멈춤
             target_char.is_previewing_bubble = True
             target_char.show_dialogue("미리보기", duration=999999)  # 긴 시간 유지
